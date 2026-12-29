@@ -36,6 +36,7 @@ use tokio::time::Instant;
 
 use crate::db::Db;
 use crate::library::LibraryRow;
+use crate::search::text::fold;
 use crate::settings::{Settings, SettingsStore, TvMetadata};
 use crate::store::{self, Store};
 use crate::util::normalize_key;
@@ -676,21 +677,26 @@ fn decode_entities(text: &str) -> String {
 }
 
 /// How well titles a provider has for an entry fit the one the scanner found:
-/// 3 for the same title, 1.5 when one contains the other, else 0.
+/// 3 for the same title, 2.5 for one that differs in its accents alone, which
+/// release names leave out ("Amelie" for "Amélie"), 1.5 when one contains the
+/// other, else 0.
 pub(crate) fn title_score<'a>(wanted: &str, titles: impl IntoIterator<Item = &'a str>) -> f64 {
-    let wanted = normalize_key(wanted);
+    let key = normalize_key(wanted);
+    let wanted = fold(wanted);
     if wanted.is_empty() {
         return 0.0;
     }
     titles
         .into_iter()
         .map(|t| {
-            let t = normalize_key(t);
-            if t.is_empty() {
+            let folded = fold(t);
+            if folded.is_empty() {
                 0.0
-            } else if t == wanted {
+            } else if normalize_key(t) == key {
                 3.0
-            } else if t.contains(&wanted) || wanted.contains(&t) {
+            } else if folded == wanted {
+                2.5
+            } else if folded.contains(&wanted) || wanted.contains(&folded) {
                 1.5
             } else {
                 0.0
@@ -779,6 +785,9 @@ mod tests {
     fn titles_and_years_score() {
         assert_eq!(title_score("The Office (US)", ["The Office US"]), 3.0);
         assert_eq!(title_score("Office", ["The Office", "Bureau"]), 1.5);
+        assert_eq!(title_score("Amelie", ["Amélie"]), 2.5);
+        assert_eq!(title_score("Amélie", ["Amelie", "Amélie"]), 3.0);
+        assert_eq!(title_score("Bjornstad", ["Björnstad: Extra"]), 1.5);
         assert_eq!(title_score("Dark", ["Lost"]), 0.0);
         assert_eq!(title_score("", ["Anything"]), 0.0);
         assert_eq!(year_score(Some(2005), Some(2005)), 2.0);
