@@ -1496,7 +1496,7 @@ fn best_match(results: &[SearchResult], title: &str, year: Option<i64>) -> Optio
         .enumerate()
         .filter_map(|(rank, r)| {
             let titles = [r.title.as_deref(), r.original_title.as_deref()];
-            let title_score = title_score(title, titles.into_iter().flatten());
+            let fit = title_score(title, titles.into_iter().flatten());
             let year_score = match (year, r.release_date.as_deref().and_then(year_of)) {
                 (Some(want), Some(got)) if want == got => 2.0,
                 (Some(want), Some(got)) if (want - got).abs() == 1 => 1.0,
@@ -1505,8 +1505,8 @@ fn best_match(results: &[SearchResult], title: &str, year: Option<i64>) -> Optio
             };
             // A result needs a title that matches, or to be TMDB's first
             // answer for the right year (its title may be in another language).
-            let plausible = title_score > 0.0 || (rank == 0 && year_score >= 2.0);
-            plausible.then(|| (r.id, title_score + year_score + r.popularity.min(100.0) / 1000.0))
+            let plausible = fit > 0.0 || (rank == 0 && year_score >= 2.0);
+            plausible.then(|| (r.id, fit + year_score + r.popularity.min(100.0) / 1000.0))
         })
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(id, _)| id)

@@ -677,9 +677,9 @@ fn decode_entities(text: &str) -> String {
 }
 
 /// How well titles a provider has for an entry fit the one the scanner found:
-/// 3 for the same title, 2.5 for one that differs in its accents alone, which
-/// release names leave out ("Amelie" for "Amélie"), 1.5 when one contains the
-/// other, else 0.
+/// 3 for the same title, 2.5 for one that is the same only as search compares
+/// it (see [`fold`]), since release names leave accents out ("Amelie" for
+/// "Amélie"), 1.5 when one contains the other, else 0.
 pub(crate) fn title_score<'a>(wanted: &str, titles: impl IntoIterator<Item = &'a str>) -> f64 {
     let key = normalize_key(wanted);
     let wanted = fold(wanted);
