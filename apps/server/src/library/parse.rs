@@ -75,6 +75,10 @@ static SEASON_EPISODE: LazyLock<Regex> = LazyLock::new(|| {
 static SXXEYY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^a-z0-9])s(\d{1,4})[ ._-]*e(\d{1,4})(?:(?:[ ._]*-[ ._]*e?|[ ._]*e)(\d{1,4}))?").unwrap()
 });
+/// The last of several episodes, right after the first's number (`-E10`, `-10`,
+/// `E02`).
+static LAST_EPISODE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:[ ._]*-[ ._]*e?|[ ._]*e)(\d{1,4})").unwrap());
 static NXNN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(\d{1,2})x(\d{2,3})(?:[^0-9]|$)").unwrap());
 /// A film's year right after its title: ` (2018)`, `.2018.`. After a dash
@@ -460,10 +464,14 @@ fn names_a_files_episode(folder: &str) -> bool {
     let name = strip_brackets(folder);
     let numbers = [&*SEASON_EPISODE, &*SXXEYY, &*NXNN];
     let Some(c) = numbers.into_iter().find_map(|re| re.captures(&name)) else { return false };
-    let rest = &name[c.get(0).unwrap().end()..];
-    let number = |n: usize| c.get(n).and_then(|m| m.as_str().parse::<i32>().ok());
-    let pair = c.get(3).is_none() || number(3) == number(2).map(|first| first + 1);
-    pair && !numbers.into_iter().chain([&*EP_ONLY]).any(|re| re.is_match(rest))
+    let mut rest = &name[c.get(2).unwrap().end()..];
+    if let Some(last) = LAST_EPISODE.captures(rest) {
+        if last[1].parse::<i32>().ok() != c[2].parse::<i32>().ok().map(|first| first + 1) {
+            return false;
+        }
+        rest = &rest[last.get(0).unwrap().end()..];
+    }
+    !numbers.into_iter().chain([&*EP_ONLY]).any(|re| re.is_match(rest))
 }
 
 pub fn parse_episode(path: &Path, root: &Path) -> EpisodeName {
@@ -1422,6 +1430,8 @@ pub(crate) mod tests {
         // One file with two episodes.
         let e = episode("Paper Lanterns/Paper.Lanterns.S02E05.E06.DVDRip.XviD-GRP/paper.lanterns.205206-grp.avi");
         assert_eq!((e.season, e.episode, e.episode_end), (2, Some(5), Some(6)));
+        let e = episode("Paper Lanterns/Paper_Lanterns.7x23-24.DVDRip_XviD-GRP/pl.723.avi");
+        assert_eq!((e.season, e.episode), (7, Some(23)));
 
         // The file's own season and episode, or date, win.
         let e = episode("Paper Lanterns/Paper.Lanterns.S01E12.720p-GRP/paper.lanterns.s01e13.720p-grp.mkv");
@@ -1430,9 +1440,16 @@ pub(crate) mod tests {
         assert_eq!(e.air_date.as_deref(), Some("2024-05-01"));
 
         // Not the folder of a season, of several episodes, or further up.
-        for folder in
-            ["S01.720p-GRP", "S01E01-E10.720p-GRP", "S01E01-S01E10", "S01E01-E03", "1x01-1x10", "S01E02/Other"]
-        {
+        for folder in [
+            "S01.720p-GRP",
+            "S01E01-E10.720p-GRP",
+            "S01E01-S01E10",
+            "S01E01-E03",
+            "1x01-1x10",
+            "1x01-10",
+            "Season 1 Episode 1-10",
+            "S01E02/Other",
+        ] {
             let e = episode(&format!("Paper Lanterns/Paper.Lanterns.{folder}/grp-pl.mkv"));
             assert_eq!(e.episode, None, "{folder}");
         }
