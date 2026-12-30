@@ -447,6 +447,25 @@ pub(super) fn film_like_season(folder: &str, stem: &str) -> bool {
         && !numbered()
 }
 
+/// Whether a file's name says which episode it is: its season and number, or
+/// its date.
+fn names_episode(stem: &str) -> bool {
+    let name = strip_brackets(stem);
+    [&*SEASON_EPISODE, &*SXXEYY, &*NXNN, &*DATE].into_iter().any(|re| re.is_match(&name))
+}
+
+/// Whether a folder's name says which episode its file is: one, or two in a
+/// row (`Show.S01E01E02`). With more (`Show.S01E01-E10`), each has a file.
+fn names_a_files_episode(folder: &str) -> bool {
+    let name = strip_brackets(folder);
+    let numbers = [&*SEASON_EPISODE, &*SXXEYY, &*NXNN];
+    let Some(c) = numbers.into_iter().find_map(|re| re.captures(&name)) else { return false };
+    let rest = &name[c.get(0).unwrap().end()..];
+    let number = |n: usize| c.get(n).and_then(|m| m.as_str().parse::<i32>().ok());
+    let pair = c.get(3).is_none() || number(3) == number(2).map(|first| first + 1);
+    pair && !numbers.into_iter().chain([&*EP_ONLY]).any(|re| re.is_match(rest))
+}
+
 pub fn parse_episode(path: &Path, root: &Path) -> EpisodeName {
     parse_hinted_episode(path, root, None)
 }
@@ -456,7 +475,15 @@ pub fn parse_episode(path: &Path, root: &Path) -> EpisodeName {
 pub(super) fn parse_hinted_episode(path: &Path, root: &Path, hint: Option<&FileHint>) -> EpisodeName {
     let comps = rel_components(path, root);
     let dirs = &comps[..comps.len().saturating_sub(1)];
-    let stem = file_stem(path);
+    let mut stem = file_stem(path);
+    // Releases often give a short name to a file whose folder has it whole
+    // (`Show.S01E02.720p-GROUP/show.102.mkv`).
+    if let Some(folder) = dirs.last()
+        && !names_episode(&stem)
+        && names_a_files_episode(folder)
+    {
+        stem = folder.clone();
+    }
     let clean_stem = strip_brackets(&stem);
 
     // Show folder: the first directory below the library root, unless that
@@ -1378,6 +1405,37 @@ pub(crate) mod tests {
         assert_eq!((e.season, e.episode, e.title), (1, Some(12), None));
         let e = episode("Frieren/[Group] Frieren - 12v2 [GRP].mkv");
         assert_eq!((e.episode, e.title), (Some(12), None));
+    }
+
+    #[test]
+    fn an_episodes_own_folder_numbers_a_short_file_name() {
+        let e = episode("Paper Lanterns/Paper.Lanterns.S01E02.720p.HDTV.x264-GRP/paper.lanterns.102.720p-grp.mkv");
+        assert_eq!((e.show.as_str(), e.season, e.episode, e.title), ("Paper Lanterns", 1, Some(2), None));
+        let e = episode("Paper Lanterns/Season 4/Paper.Lanterns.S04E08.The.Ferry.DVDRip.XviD-GRP/grp-pl408.avi");
+        assert_eq!((e.season, e.episode, e.title.as_deref()), (4, Some(8), Some("The Ferry")));
+        let e = episode("Paper Lanterns/Paper Lanterns 2x03/pl.mkv");
+        assert_eq!((e.season, e.episode), (2, Some(3)));
+        // A number alone says less than the folder's season and episode.
+        let e = episode("Paper Lanterns/Paper.Lanterns.S03E05.720p-GRP/Paper Lanterns E05.mkv");
+        assert_eq!((e.season, e.episode), (3, Some(5)));
+
+        // One file with two episodes.
+        let e = episode("Paper Lanterns/Paper.Lanterns.S02E05.E06.DVDRip.XviD-GRP/paper.lanterns.205206-grp.avi");
+        assert_eq!((e.season, e.episode, e.episode_end), (2, Some(5), Some(6)));
+
+        // The file's own season and episode, or date, win.
+        let e = episode("Paper Lanterns/Paper.Lanterns.S01E12.720p-GRP/paper.lanterns.s01e13.720p-grp.mkv");
+        assert_eq!((e.season, e.episode), (1, Some(13)));
+        let e = episode("Paper Lanterns/Paper.Lanterns.S01E12.720p-GRP/Paper Lanterns 2024-05-01.mkv");
+        assert_eq!(e.air_date.as_deref(), Some("2024-05-01"));
+
+        // Not the folder of a season, of several episodes, or further up.
+        for folder in
+            ["S01.720p-GRP", "S01E01-E10.720p-GRP", "S01E01-S01E10", "S01E01-E03", "1x01-1x10", "S01E02/Other"]
+        {
+            let e = episode(&format!("Paper Lanterns/Paper.Lanterns.{folder}/grp-pl.mkv"));
+            assert_eq!(e.episode, None, "{folder}");
+        }
     }
 
     #[test]

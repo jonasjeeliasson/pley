@@ -9,6 +9,12 @@ describes how they are made.
 
 ## [Unreleased]
 
+### Fixed
+
+- An episode whose file has a short name, such as `show.102.mkv`, takes its
+  season and number from its own folder, such as `Show.S01E02.720p-GROUP`. The
+  next scan corrects those already in the library.
+
 ## [0.2.1] - 2026-12-30
 
 ### Added
