@@ -9,6 +9,11 @@ describes how they are made.
 
 ## [Unreleased]
 
+### Added
+
+- Movies and shows made in the languages you choose keep their titles and
+  summaries in them (Settings → Metadata → Use the original language for).
+
 ## [0.2.1] - 2026-12-30
 
 ### Added
