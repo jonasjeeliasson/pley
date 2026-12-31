@@ -9,8 +9,25 @@ describes how they are made.
 
 ## [Unreleased]
 
+### Added
+
+- Movies and shows made in the languages you choose keep their titles and
+  summaries in them (Settings → Metadata → Keep original language).
+
+### Changed
+
+- A movie or an episode counts as watched 20 seconds before its credits instead
+  of at 90%. When Pley doesn't know where they begin, a movie does at 92.5% and
+  an episode still at 90%.
+
 ### Fixed
 
+- Going back a little as a movie or an episode ends no longer counts it as
+  played twice or puts it back in Continue Watching, and neither does playing
+  on in a Plex or Jellyfin app that marked it watched itself.
+- On the web and on a Chromecast or an AirPlay device, a shorter version of a
+  movie or an episode left late in a longer one starts over instead of ending
+  at once.
 - An episode whose file has a short name, such as `show.102.mkv`, takes its
   season and number from its own folder, such as `Show.S01E02.720p-GROUP`. The
   next scan corrects those already in the library.
