@@ -142,7 +142,7 @@
     "nfoToggle": "Leer los archivos NFO",
     "language": "Títulos y resúmenes",
     "languageHint": "Para TMDB y TheTVDB. TVmaze está en inglés.",
-    "originalLanguages": "Usar el idioma original para",
+    "originalLanguages": "Mantener el idioma original",
     "originalLanguagesHint": "Las películas y series hechas en estos idiomas tienen en ellos sus títulos y resúmenes, o en el idioma de arriba si faltan. No se aplica a TVmaze. Cualquier cambio vuelve a obtener todas las películas y series.",
     "originalLanguagesAdd": "Añadir un idioma…",
     "originalLanguagesRemove": "Quitar {{language}}",

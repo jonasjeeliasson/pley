@@ -141,7 +141,7 @@
     "nfoToggle": "NFO-Dateien lesen",
     "language": "Titel und Zusammenfassungen",
     "languageHint": "Für TMDB und TheTVDB. TVmaze ist auf Englisch.",
-    "originalLanguages": "Originalsprache verwenden für",
+    "originalLanguages": "Originalsprache beibehalten",
     "originalLanguagesHint": "Filme und Serien, die in diesen Sprachen gedreht wurden, behalten Titel und Zusammenfassungen in ihrer Originalsprache. Was in ihr fehlt, erscheint in der oben gewählten Sprache. Nicht für TVmaze. Bei einer Änderung werden alle Filme und Serien neu abgerufen.",
     "originalLanguagesAdd": "Sprache hinzufügen…",
     "originalLanguagesRemove": "{{language}} entfernen",

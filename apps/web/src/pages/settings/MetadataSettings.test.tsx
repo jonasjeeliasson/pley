@@ -195,7 +195,7 @@ describe("MetadataSettings", () => {
       "PUT /api/settings": (req) => ({ ...SETTINGS, ...(req.body as Partial<Settings>) }),
     });
     renderWithProviders(<MetadataSettings />);
-    const list = await screen.findByLabelText("Use the original language for");
+    const list = await screen.findByLabelText("Keep original language");
     expect(within(list).queryByRole("option", { name: "Japanese (Japan)" })).not.toBeInTheDocument();
     await user.selectOptions(list, "sv-SE");
     await user.click(screen.getByRole("button", { name: "Remove Japanese (Japan)" }));
@@ -207,7 +207,7 @@ describe("MetadataSettings", () => {
     mockApi({ "GET /api/settings": () => SETTINGS });
     renderWithProviders(<MetadataSettings />);
     expect(await screen.findByLabelText("Titles and summaries")).toBeInTheDocument();
-    expect(screen.queryByLabelText("Use the original language for")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Keep original language")).not.toBeInTheDocument();
   });
 
   it("leaves TheIntroDB off, says no key is set, and saves it turned on with a key", async () => {

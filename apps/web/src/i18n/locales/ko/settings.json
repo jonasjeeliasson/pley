@@ -140,7 +140,7 @@
     "nfoToggle": "NFO 파일 읽기",
     "language": "제목 및 줄거리",
     "languageHint": "TMDB와 TheTVDB에 적용됩니다. TVmaze는 영어로 제공됩니다.",
-    "originalLanguages": "원래 언어로 표시할 언어",
+    "originalLanguages": "원래 언어 유지",
     "originalLanguagesHint": "이 언어로 제작된 영화와 프로그램은 제목과 줄거리가 원래 언어로 표시되고, 없으면 위에서 고른 언어로 표시됩니다. TVmaze에는 적용되지 않습니다. 바꾸면 모든 영화와 프로그램의 정보를 다시 가져옵니다.",
     "originalLanguagesAdd": "언어 추가…",
     "originalLanguagesRemove": "삭제: {{language}}",

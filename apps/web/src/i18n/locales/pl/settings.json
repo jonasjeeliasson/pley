@@ -143,7 +143,7 @@
     "nfoToggle": "Odczytuj pliki NFO",
     "language": "Tytuły i opisy",
     "languageHint": "Dla TMDB i TheTVDB. TVmaze jest po angielsku.",
-    "originalLanguages": "Zachowaj język oryginału dla",
+    "originalLanguages": "Zachowaj język oryginału",
     "originalLanguagesHint": "Filmy i seriale nakręcone w tych językach mają w nich tytuły i opisy, a gdy ich brakuje, w języku wybranym powyżej. Nie dotyczy TVmaze. Po zmianie wszystkie filmy i seriale są pobierane od nowa.",
     "originalLanguagesAdd": "Dodaj język…",
     "originalLanguagesRemove": "Usuń: {{language}}",

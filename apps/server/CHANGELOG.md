@@ -12,7 +12,7 @@ describes how they are made.
 ### Added
 
 - Movies and shows made in the languages you choose keep their titles and
-  summaries in them (Settings → Metadata → Use the original language for).
+  summaries in them (Settings → Metadata → Keep original language).
 
 ## [0.2.1] - 2026-12-30
 

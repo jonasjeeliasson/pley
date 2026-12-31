@@ -141,7 +141,7 @@
     "nfoToggle": "NFO dosyalarını oku",
     "language": "Adlar ve özetler",
     "languageHint": "TMDB ve TheTVDB için. TVmaze İngilizcedir.",
-    "originalLanguages": "Özgün dilini koru",
+    "originalLanguages": "Özgün dili koru",
     "originalLanguagesHint": "Bu dillerde çekilen film ve dizilerin adları ve özetleri kendi dillerinde, eksik olanlar yukarıdaki dilde gösterilir. TVmaze için geçerli değildir. Değişiklik her film ve diziyi yeniden getirir.",
     "originalLanguagesAdd": "Dil ekle…",
     "originalLanguagesRemove": "Kaldır: {{language}}",

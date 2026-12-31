@@ -98,7 +98,7 @@ and TheTVDB otherwise. You can also always use **TMDB**, **TheTVDB** or
 
 Swedish shows can have Swedish titles while the rest are in English:
 
-1. In **Settings → Metadata → Use the original language for**, add a language.
+1. In **Settings → Metadata → Keep original language**, add a language.
 2. Choose **Save**. Pley fetches every movie and show again.
 
 Movies and shows made in that language then have their titles, summaries and
