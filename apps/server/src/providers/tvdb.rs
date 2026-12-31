@@ -290,7 +290,7 @@ impl Tvdb {
             .original_language
             .clone()
             .filter(|original| *original != lang && keeps_original(&settings.original_languages, original));
-        let complete = |e: &Episode| text(e.name.as_deref()).is_some() && text(e.overview.as_deref()).is_some();
+        let complete = |e: &Episode| has_real_name(e) && text(e.overview.as_deref()).is_some();
         let translated = if series.original_language.as_deref() == Some(lang.as_str())
             || (original.is_some() && episodes.iter().all(complete))
         {
@@ -501,12 +501,21 @@ fn keeps_original(languages: &[String], original: &str) -> bool {
     languages.iter().any(|l| known(l) && language(l) == original)
 }
 
-/// Gives the episodes that lack a name or a summary those of `translated`.
+/// Whether an episode has a name that isn't only its number: TheTVDB has
+/// "Episode 1" as the original name of many it has a real one for in another
+/// language.
+fn has_real_name(episode: &Episode) -> bool {
+    text(episode.name.as_deref())
+        .is_some_and(|name| !crate::metadata::is_placeholder_name(&name, episode.number.unwrap_or_default()))
+}
+
+/// Gives the episodes that lack a name or a summary those of `translated`. A
+/// name that is only a number gives way to a real one.
 fn fill_in(episodes: &mut [Episode], translated: Vec<Episode>) {
     let mut translated: HashMap<i64, Episode> = translated.into_iter().filter_map(|e| Some((e.id?, e))).collect();
     for episode in episodes {
         let Some(other) = episode.id.and_then(|id| translated.remove(&id)) else { continue };
-        if text(episode.name.as_deref()).is_none() {
+        if !has_real_name(episode) && (has_real_name(&other) || text(episode.name.as_deref()).is_none()) {
             episode.name = other.name;
         }
         if text(episode.overview.as_deref()).is_none() {
@@ -887,6 +896,27 @@ mod tests {
         let french = episodes(EPISODES_FRA).into_iter().find(|e| e.id == Some(3001)).unwrap().overview;
         assert!(french.is_some());
         assert_eq!(pilot.summary, french, "the metadata language's, for want of its own");
+    }
+
+    #[test]
+    fn a_name_that_is_only_a_number_gives_way_to_a_real_one() {
+        let named = |own: &str, translated: &str| {
+            let episode = |name: &str| Episode {
+                id: Some(1),
+                name: Some(name.to_owned()),
+                season_number: Some(1),
+                number: Some(1),
+                ..Episode::default()
+            };
+            let mut episodes = vec![episode(own)];
+            fill_in(&mut episodes, vec![episode(translated)]);
+            episodes.remove(0).name.unwrap()
+        };
+        assert_eq!(named("Episode 1", "The Wreck"), "The Wreck");
+        assert_eq!(named("第 1 集", "The Wreck"), "The Wreck");
+        assert_eq!(named("Avsnitt 1", "Episode 1"), "Avsnitt 1", "neither is real: its own stays");
+        assert_eq!(named("Vraket", "The Wreck"), "Vraket");
+        assert_eq!(named("", "Episode 1"), "Episode 1", "better than nothing");
     }
 
     #[test]

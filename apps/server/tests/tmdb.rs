@@ -213,6 +213,7 @@ fn answer(path: &str, query: &[(String, String)], added: bool) -> Option<Value> 
         "/tv/9004/season/1" => {
             let words = match param("language") {
                 Some("sv-SE") => [("Mörkret", "Lyktorna slocknar."), ("Avsnitt 2", ""), ("Avsnitt 3", "")],
+                Some("sv-FI") => [("Mörkret", "Lyktorna slocknar."), ("Hamnen", "En båt."), ("Avsnitt 3", "")],
                 Some("fr-FR") => [("L'Obscurité", "Les lanternes."), ("Le Port", "Un bateau."), ("Épisode 3", "")],
                 _ => [("The Dark", "Lanterns go out."), ("The Harbor", "A boat."), ("The Return", "She is back.")],
             };
@@ -1052,6 +1053,123 @@ async fn chosen_languages_stay_original() {
     app.wait_for_scans().await;
     assert_eq!(detail(show).await["title"], json!("Rue des Lanternes"));
     assert_eq!(detail(film).await["title"], json!("The Lighthouse Keeper"));
+}
+
+/// The number, title and summary of every episode, by number.
+async fn episode_words(app: &TestApp) -> Vec<(Option<i64>, String, Option<String>)> {
+    sqlx::query_as("SELECT idx, title, summary FROM items WHERE kind = 'episode' ORDER BY idx, title")
+        .fetch_all(&app.state.db.read)
+        .await
+        .unwrap()
+}
+
+/// A metadata language that is the original one of another country fills in
+/// what that has no words for, before English does.
+#[tokio::test]
+async fn another_regions_words_come_before_english() {
+    let (app, tmdb, admin, _) = world().await;
+    app.put("/api/settings", &admin, json!({"metadata_language": "sv-FI", "original_languages": ["sv-SE"]})).await;
+    use_key(&app, &admin, KEY).await;
+    for number in 1..=3 {
+        app.media_file(&format!("tv/Lyktgatan (2018)/Season 01/Lyktgatan - S01E0{number}.mkv"), 1024);
+    }
+    app.library(&admin, "TV", "shows", "tv").await;
+    let words = |number, title: &str, summary: &str| (Some(number), title.to_owned(), Some(summary.to_owned()));
+    assert_eq!(
+        episode_words(&app).await,
+        [
+            words(1, "Mörkret", "Lyktorna slocknar."),
+            words(2, "Hamnen", "En båt."),
+            words(3, "The Return", "She is back."),
+        ]
+    );
+    let asked = tmdb.requested("/tv/9004/season/1?");
+    assert_eq!(asked.len(), 3, "each language once: {asked:?}");
+}
+
+/// A file without a number is found by its episode's title in the metadata
+/// language too, when the show stays in its own; one episode is one file's.
+#[tokio::test]
+async fn unnumbered_files_are_found_by_either_title() {
+    let (app, tmdb, admin, _) = world().await;
+    app.put("/api/settings", &admin, json!({"original_languages": ["sv-SE"]})).await;
+    use_key(&app, &admin, KEY).await;
+    let season = "tv/Lyktgatan (2018)/Season 01";
+    app.media_file(&format!("{season}/Lyktgatan - S01E03.mkv"), 1024);
+    app.media_file(&format!("{season}/The Harbor.mkv"), 1024);
+    app.media_file(&format!("{season}/The Dark.mkv"), 1024);
+    let tv = app.library(&admin, "TV", "shows", "tv").await;
+    let found = [
+        (Some(1), "Mörkret".to_owned(), Some("Lyktorna slocknar.".to_owned())),
+        (Some(2), "The Harbor".to_owned(), Some("A boat.".to_owned())),
+        (Some(3), "The Return".to_owned(), Some("She is back.".to_owned())),
+    ];
+    assert_eq!(episode_words(&app).await, found);
+    let asked = tmdb.requested("/tv/9004/season/1?");
+    assert_eq!(asked.len(), 2, "each language once: {asked:?}");
+
+    // The first episode has its file, which another isn't as well, and a
+    // title in neither language is no episode's.
+    app.media_file(&format!("{season}/Mörkret.mkv"), 1024);
+    app.media_file(&format!("{season}/Behind the Lamps.mkv"), 1024);
+    rescan(&app, &admin, tv).await;
+    let unknown = |title: &str| (None, title.to_owned(), None);
+    let mut all = vec![unknown("Behind the Lamps"), unknown("Mörkret")];
+    all.extend(found);
+    assert_eq!(episode_words(&app).await, all);
+}
+
+/// Languages chosen while TMDB has no key are those of every movie once it
+/// has one again.
+#[tokio::test]
+async fn languages_chosen_without_a_key_reach_movies_with_one() {
+    let (app, _tmdb, admin, movies) = world().await;
+    use_key(&app, &admin, KEY).await;
+    app.media_file("movies/Fyren (2011)/Fyren (2011).mkv", 1024);
+    rescan(&app, &admin, movies).await;
+    let film = app.ids(movies, &admin).await["The Lighthouse Keeper"];
+    let title = async || app.get(&format!("/api/items/{film}"), &admin).await.body["title"].clone();
+
+    use_key(&app, &admin, "").await;
+    app.put("/api/settings", &admin, json!({"original_languages": ["sv-SE"]})).await;
+    app.wait_for_scans().await;
+    assert_eq!(title().await, json!("The Lighthouse Keeper"), "what it had stays meanwhile");
+    use_key(&app, &admin, KEY).await;
+    assert_eq!(title().await, json!("Fyren"));
+}
+
+/// A first or returning key has only the movies that were described fetched
+/// again, but those that are locked; another key has none.
+#[tokio::test]
+async fn a_returning_key_fetches_described_movies_again() {
+    let (app, _tmdb, admin, movies) = world().await;
+    for name in ["Fetched", "Locked", "Unknown"] {
+        app.media_file(&format!("movies/{name} (2001)/{name} (2001).mkv"), 1024);
+    }
+    rescan(&app, &admin, movies).await;
+    let db = &app.state.db;
+    let keys = |before: &str, after: &str| {
+        let with = |key: &str| pley::settings::Settings { tmdb_api_key: key.to_owned(), ..Default::default() };
+        (with(before), with(after))
+    };
+    let after = async |(before, after): (pley::settings::Settings, pley::settings::Settings)| {
+        sqlx::query(
+            "UPDATE items SET metadata_locked = title = 'Locked',
+                 metadata_at = CASE title WHEN 'Unknown' THEN -5 ELSE 5 END WHERE kind = 'movie'",
+        )
+        .execute(&db.write)
+        .await
+        .unwrap();
+        assert!(pley::providers::settings_changed(db, &before, &after).await.unwrap(), "libraries are scanned");
+        sqlx::query_scalar::<_, String>(
+            "SELECT title FROM items WHERE metadata_at IS NULL AND title IN ('Fetched', 'Locked', 'Unknown')",
+        )
+        .fetch_all(&db.read)
+        .await
+        .unwrap()
+    };
+    assert_eq!(after(keys("", "a")).await, ["Fetched"]);
+    assert!(after(keys("a", "b")).await.is_empty());
 }
 
 /// A crew credit TMDB has without its person is left out: the season it is in

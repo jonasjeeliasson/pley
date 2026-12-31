@@ -231,6 +231,18 @@ fn original_language<'a>(languages: &'a [String], original: &str, countries: &[S
     Some(same.find(|l| region(l)).unwrap_or(first))
 }
 
+/// The languages that fill in what a show described in `language` lacks:
+/// the metadata language, another region's of the same one too (Taiwan's
+/// Chinese for China's), then English, unless the metadata language is.
+fn fallback_languages<'a>(language: &str, metadata_language: &'a str) -> Vec<&'a str> {
+    let mut languages = vec![metadata_language];
+    if !primary(metadata_language).eq_ignore_ascii_case("en") {
+        languages.push("en-US");
+    }
+    languages.retain(|l| !l.eq_ignore_ascii_case(language));
+    languages
+}
+
 /// A language without its region: "sv" of "sv-SE".
 fn primary(language: &str) -> &str {
     language.split(['-', '_']).next().unwrap_or(language)
@@ -366,10 +378,11 @@ fn season_episode<'a>(
 }
 
 /// Whether `name` is one TMDB makes up for an episode it has no name for in
-/// that language: the episode's number and a word or two, "Episode 3",
-/// "Épisode 3", "第 3 集", "3화", or the number as an ordinal, "3. epizód". A
-/// title of more, or with punctuation, such as "Pilot (1)", is a real one.
-fn is_placeholder_name(name: &str, number: i64) -> bool {
+/// that language, or TheTVDB was given for want of one: the episode's number
+/// and a word or two, "Episode 3", "Épisode 3", "第 3 集", "3화", or the number
+/// as an ordinal, "3. epizód". A title of more, or with punctuation, such as
+/// "Pilot (1)", is a real one.
+pub(crate) fn is_placeholder_name(name: &str, number: i64) -> bool {
     let number = number.to_string();
     let name = name.trim();
     if name.is_empty() {
@@ -1337,7 +1350,8 @@ impl MetadataAgent {
         if let Some(language) = &original {
             words = self.get_in::<Words>(&path, &[], language).await?.or(words);
         }
-        let language = original.unwrap_or_else(|| self.settings.get().metadata_language.clone());
+        let metadata_language = self.settings.get().metadata_language.clone();
+        let language = original.unwrap_or_else(|| metadata_language.clone());
         let region = self.region();
         let (rating, country) = details
             .content_ratings
@@ -1438,13 +1452,38 @@ impl MetadataAgent {
             // transaction: a commit each kept the database's one writer
             // busy, and the rest of a new library's fetch waiting for it.
             let mut found = Vec::new();
+            let mut unnamed = Vec::new();
             for (episode_id, number, file_title, duration_ms, thumb) in episodes {
                 let item = SeasonItem { number, title: &file_title, duration_ms };
-                let Some(ep) = season_episode(&season.episodes, &item, &taken) else { continue };
+                let Some(ep) = season_episode(&season.episodes, &item, &taken) else {
+                    if number.is_none() {
+                        unnamed.push((episode_id, file_title, duration_ms, thumb));
+                    }
+                    continue;
+                };
                 let still = self.artwork(thumb.as_deref(), ep.still_path.as_deref(), "w780").await;
                 found.push((episode_id, ep, still));
             }
-            let others = self.season_in_others(tmdb_id, number, &found, &language).await?;
+            // A file without a number may be named in the metadata language
+            // rather than in the show's own.
+            let mut translated = None;
+            if !unnamed.is_empty() && !language.eq_ignore_ascii_case(&metadata_language) {
+                translated = self.season_in(tmdb_id, number, &metadata_language).await?;
+            }
+            if let Some(translated) = &translated {
+                let mut taken: HashSet<i64> =
+                    taken.iter().copied().chain(found.iter().map(|(_, ep, _)| ep.episode_number)).collect();
+                for (episode_id, file_title, duration_ms, thumb) in unnamed {
+                    let item = SeasonItem { number: None, title: &file_title, duration_ms };
+                    let named = season_episode(&translated.episodes, &item, &taken);
+                    let Some(ep) = named.and_then(|e| season.episode(e.episode_number)) else { continue };
+                    taken.insert(ep.episode_number);
+                    let still = self.artwork(thumb.as_deref(), ep.still_path.as_deref(), "w780").await;
+                    found.push((episode_id, ep, still));
+                }
+            }
+            let others =
+                self.season_in_others(tmdb_id, number, &found, &language, &metadata_language, translated).await?;
             let mut tx = self.db.write.begin().await.map_err(|e| TmdbError::Other(e.into()))?;
             sqlx::query(
                 "UPDATE items SET title = ?, sort_title = ?, summary = ?, release_date = ?, year = ?, poster = COALESCE(?, poster),
@@ -1526,18 +1565,20 @@ impl MetadataAgent {
     /// `language` has no translation of: TMDB answers for those with no
     /// overview and a name of its own making ("Épisode 3"), until someone
     /// translates them, which can take weeks for a new season. Each is asked
-    /// only while one of the episodes the library has lacks either.
+    /// only while one of the episodes the library has lacks either;
+    /// `translated` is the season in the metadata language when it was asked
+    /// for already.
     async fn season_in_others(
         &self,
         tmdb_id: i64,
         number: i64,
         found: &[(i64, &EpisodeDetails, Option<String>)],
         language: &str,
+        metadata_language: &str,
+        mut translated: Option<SeasonDetails>,
     ) -> Result<Vec<SeasonDetails>, TmdbError> {
-        let metadata_language = self.settings.get().metadata_language.clone();
-        let mut asked = vec![primary(language)];
         let mut others: Vec<SeasonDetails> = Vec::new();
-        for next in [metadata_language.as_str(), "en-US"] {
+        for next in fallback_languages(language, metadata_language) {
             let lacks = |ep: &EpisodeDetails, has: fn(&EpisodeDetails) -> bool| {
                 !has(ep) && !others.iter().filter_map(|s| s.episode(ep.episode_number)).any(has)
             };
@@ -1547,17 +1588,21 @@ impl MetadataAgent {
             if !untranslated {
                 break;
             }
-            if asked.iter().any(|a| a.eq_ignore_ascii_case(primary(next))) {
-                continue;
-            }
-            asked.push(primary(next));
-            match self.get_in(&format!("/tv/{tmdb_id}/season/{number}"), &[], next).await {
-                Ok(season) => others.push(season),
-                Err(TmdbError::NotFound) => {}
-                Err(e) => return Err(e),
-            }
+            others.extend(match translated.take_if(|_| next == metadata_language) {
+                Some(season) => Some(season),
+                None => self.season_in(tmdb_id, number, next).await?,
+            });
         }
         Ok(others)
+    }
+
+    /// A season in `language`, if TMDB has the season.
+    async fn season_in(&self, tmdb_id: i64, number: i64, language: &str) -> Result<Option<SeasonDetails>, TmdbError> {
+        match self.get_in(&format!("/tv/{tmdb_id}/season/{number}"), &[], language).await {
+            Ok(season) => Ok(Some(season)),
+            Err(TmdbError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// The TMDB picture `remote` as a stored reference, unless the item has
@@ -1731,6 +1776,21 @@ mod tests {
         assert_eq!(of("cn", "HK"), Some("zh-CN"));
         assert_eq!(of("en", "SE"), None);
         assert_eq!(original_language(&[], "sv", &[]), None);
+    }
+
+    #[test]
+    fn what_a_language_lacks_is_in_the_metadata_language_then_english() {
+        // The metadata language itself, as without a language chosen.
+        assert_eq!(fallback_languages("fr-FR", "fr-FR"), ["en-US"]);
+        assert!(fallback_languages("en-US", "en-US").is_empty());
+        assert!(fallback_languages("en-GB", "en-GB").is_empty());
+        // A show's own.
+        assert_eq!(fallback_languages("sv-SE", "fr-FR"), ["fr-FR", "en-US"]);
+        assert_eq!(fallback_languages("sv-SE", "en-GB"), ["en-GB"]);
+        assert_eq!(fallback_languages("zh-CN", "zh-TW"), ["zh-TW", "en-US"]);
+        assert_eq!(fallback_languages("en-GB", "en-US"), ["en-US"]);
+        assert_eq!(fallback_languages("en-GB", "fr-FR"), ["fr-FR", "en-US"]);
+        assert_eq!(fallback_languages("en-US", "fr-FR"), ["fr-FR"]);
     }
 
     #[test]

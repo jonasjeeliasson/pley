@@ -123,7 +123,8 @@ pub fn tv_source(settings: &Settings) -> Option<TvSource> {
 }
 
 /// After a settings change: shows are fetched again from a new TV source.
-/// So are movies and shows when the languages that stay original change.
+/// So are movies and shows when the languages that stay original change, and
+/// movies when TMDB has a key again.
 /// Returns whether libraries should be scanned to fetch what is missing.
 /// NFO files turned on or off scan every library too: the scan reads them,
 /// or drops what they set and has those items fetched again.
@@ -149,6 +150,14 @@ pub async fn settings_changed(db: &Db, before: &Settings, after: &Settings) -> s
         .await?;
     }
     let tmdb_key = before.tmdb_api_key != after.tmdb_api_key && !after.tmdb_api_key.is_empty();
+    // The languages may have changed while TMDB had no key to ask with.
+    if tmdb_key && before.tmdb_api_key.trim().is_empty() {
+        sqlx::query(
+            "UPDATE items SET metadata_at = NULL WHERE kind = 'movie' AND metadata_locked = 0 AND metadata_at > 0",
+        )
+        .execute(&db.write)
+        .await?;
+    }
     let tvdb_key =
         (before.tvdb_api_key != after.tvdb_api_key || before.tvdb_pin != after.tvdb_pin) && tv == Some(TvSource::Tvdb);
     let music = after.music_metadata && !before.music_metadata;
