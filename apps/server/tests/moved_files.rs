@@ -248,6 +248,8 @@ async fn episodes_their_folders_number_now_keep_their_state() {
     file_of_its_own(&app, &format!("{folder}.S01E01.720p-GRP/Quillon.Street.S01E01.mkv"), 1, 4096);
     file_of_its_own(&app, &format!("{folder}.S01E02.720p-GRP/quillon.102.mkv"), 2, 4096);
     file_of_its_own(&app, &format!("{folder}.S04E08.720p-GRP/quillon.408.mkv"), 3, 4096);
+    file_of_its_own(&app, &format!("{folder}.S04.E09.720p-GRP/quillon.street.409.mkv"), 4, 4096);
+    file_of_its_own(&app, "tv/Quillon Street/Season 5/Quillon Street S05E01.mkv", 5, 4096);
     let tv = library(&app, &admin, "TV", "shows", "tv").await;
     let episodes = async || -> Vec<(i64, i64, i64)> {
         sqlx::query_as(
@@ -260,15 +262,19 @@ async fn episodes_their_folders_number_now_keep_their_state() {
     };
     let found = episodes().await;
     let numbers = |found: &[(i64, i64, i64)]| found.iter().map(|&(s, e, _)| (s, e)).collect::<Vec<_>>();
-    assert_eq!(numbers(&found), [(1, 1), (1, 2), (4, 8)]);
+    assert_eq!(numbers(&found), [(1, 1), (1, 2), (4, 8), (4, 9), (5, 1)]);
 
-    // As a scan before made them.
-    for (&(_, _, id), title) in found[1..].iter().zip(["102", "408"]) {
+    // As a scan before made them: without a number, or with the one after the
+    // show's name.
+    for (&(_, _, id), (idx, name)) in
+        found[1..4].iter().zip([(None, "title:102"), (None, "title:408"), (Some(409), "409")])
+    {
         sqlx::query(
-            "UPDATE items SET idx = NULL, title = ?1, parent_id = s.id, key = 'episode:' || s.id || ':title:' || ?1
-             FROM (SELECT id FROM items WHERE kind = 'season' AND idx = 1) s WHERE items.id = ?2",
+            "UPDATE items SET idx = ?1, title = ?2, parent_id = s.id, key = 'episode:' || s.id || ':' || ?2
+             FROM (SELECT id FROM items WHERE kind = 'season' AND idx = 1) s WHERE items.id = ?3",
         )
-        .bind(title)
+        .bind(idx)
+        .bind(name)
         .bind(id)
         .execute(&app.state.db.write)
         .await
@@ -278,12 +284,12 @@ async fn episodes_their_folders_number_now_keep_their_state() {
     sqlx::query("UPDATE media_files SET probed = 1").execute(&app.state.db.write).await.unwrap();
     let migration = include_str!("../migrations/0106_episodes_their_folders_number.sql");
     let marked = sqlx::query(migration).execute(&app.state.db.write).await.unwrap();
-    assert_eq!(marked.rows_affected(), 2);
+    assert_eq!(marked.rows_affected(), 4);
     rescan(&app, &admin, tv).await;
 
     let found = episodes().await;
-    assert_eq!(numbers(&found), [(1, 1), (1, 2), (4, 8)]);
-    for (_, _, id) in &found[1..] {
+    assert_eq!(numbers(&found), [(1, 1), (1, 2), (4, 8), (4, 9), (5, 1)]);
+    for (_, _, id) in &found[1..4] {
         assert_eq!(watched(&app, &admin, *id).await, (json!(40_000), json!(false), Value::Null));
     }
     let marked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_files WHERE hinted IS NOT NULL")

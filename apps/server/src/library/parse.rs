@@ -467,6 +467,29 @@ fn ends_a_number(after: &str) -> bool {
     !after.starts_with(|c: char| c.is_alphanumeric() && !matches!(c, 'e' | 'E' | 'v' | 'V'))
 }
 
+/// The season of a `folder` named after one episode, when the name of a file
+/// in it has another's number, as in a folder of several episodes. Not one
+/// that is the folder's season and episode run together (`408`), or in the
+/// name of the `show`.
+fn season_of_several(stem: &str, folder: &str, show: Option<&str>) -> Option<i32> {
+    let folder = strip_brackets(folder);
+    let c = [&*SEASON_EPISODE, &*SXXEYY, &*NXNN].into_iter().find_map(|re| re.captures(&folder))?;
+    let number = |c: regex::Captures| c[1].parse::<i32>().ok();
+    let named = &folder[..c.get(1).unwrap().start()];
+    let (season, episode) = (c[1].parse::<i32>().ok()?, c[2].parse::<i32>().ok()?);
+    let bare = strip_brackets(stem);
+    let own = EP_ONLY
+        .captures(&bare)
+        .or_else(|| LEADING_NUMBER.captures(bare.trim()))
+        .and_then(number)
+        .or_else(|| number(ANIME.captures(&stem.replace('_', " "))?))
+        .or_else(|| number_after_show(stem, show?).map(|(number, _)| number))?;
+    (own != episode
+        && own != season * 100 + episode
+        && !named.split(|c: char| !c.is_ascii_digit()).any(|n| n.parse() == Ok(own)))
+    .then_some(season)
+}
+
 /// Whether a folder's name says which episode its file is: one, or two in a
 /// row (`Show.S01E01E02`). With more (`Show.S01E01-E10`), each has a file. In
 /// a show's own folder (`shows`), a number that starts the name is the show's
@@ -489,7 +512,10 @@ fn names_a_files_episode(folder: &str, shows: bool) -> bool {
         }
         rest = &rest[last.get(0).unwrap().end()..];
     }
-    !numbers.into_iter().chain([&*EP_ONLY]).any(|re| re.is_match(rest))
+    // Its own number may come again, in the title of an episode without one
+    // (`Show - S01E14 - Episode 14`).
+    !numbers.into_iter().any(|re| re.is_match(rest))
+        && EP_ONLY.captures(rest).is_none_or(|title| title[1].parse::<i32>().ok() == c[2].parse().ok())
 }
 
 pub fn parse_episode(path: &Path, root: &Path) -> EpisodeName {
@@ -501,21 +527,25 @@ pub fn parse_episode(path: &Path, root: &Path) -> EpisodeName {
 pub(super) fn parse_hinted_episode(path: &Path, root: &Path, hint: Option<&FileHint>) -> EpisodeName {
     let comps = rel_components(path, root);
     let dirs = &comps[..comps.len().saturating_sub(1)];
+    // Show folder: the first directory below the library root, unless that
+    // directory is itself a season folder.
+    let show_folder = dirs.first().filter(|d| season_from_dir(d).is_none()).cloned();
+    let folder_show = show_folder.as_deref().map(|f| title_and_year(f).0).filter(|t| !t.is_empty());
     let mut stem = file_stem(path);
+    let mut several = None;
     // Releases often give a short name to a file whose folder has it whole
     // (`Show.S01E02.720p-GROUP/show.102.mkv`).
     if let Some(folder) = dirs.last()
         && !names_episode(&stem)
         && names_a_files_episode(folder, dirs.len() == 1)
     {
-        stem = folder.clone();
+        several = season_of_several(&stem, folder, folder_show.as_deref());
+        if several.is_none() {
+            stem = folder.clone();
+        }
     }
     let clean_stem = strip_brackets(&stem);
 
-    // Show folder: the first directory below the library root, unless that
-    // directory is itself a season folder.
-    let show_folder = dirs.first().filter(|d| season_from_dir(d).is_none()).cloned();
-    let folder_show = show_folder.as_deref().map(|f| title_and_year(f).0).filter(|t| !t.is_empty());
     let mut season_dir = None;
     let mut dir_season = None;
     let hinted_season = hint.and_then(|hint| hint.season.as_ref());
@@ -529,6 +559,7 @@ pub(super) fn parse_hinted_episode(path: &Path, root: &Path, hint: Option<&FileH
             break;
         }
     }
+    let dir_season = dir_season.or(several);
 
     let mut season = None;
     let mut episode = None;
@@ -1469,6 +1500,34 @@ pub(crate) mod tests {
         assert_eq!((e.season, e.episode), (1, Some(3)));
         let e = episode("Paper.Lanterns.S02E03.720p-GRP/grp-pl203.mkv");
         assert_eq!((e.season, e.episode), (2, Some(3)));
+
+        // Several episodes in a folder named after one or two keep their numbers.
+        for (file, number) in [
+            ("01", 1),
+            ("02", 2),
+            ("03 - The Ferry", 3),
+            ("Paper Lanterns E04", 4),
+            ("[Grp] Paper Lanterns - 05 [1080p]", 5),
+            ("Paper Lanterns 06", 6),
+        ] {
+            for folder in ["S01E01.720p-GRP", "S01E01-E02.720p-GRP"] {
+                let e = episode(&format!("Paper Lanterns/Paper.Lanterns.{folder}/{file}.mkv"));
+                assert_eq!((e.season, e.episode), (1, Some(number)), "{folder}/{file}");
+            }
+        }
+        // All of the folder's season.
+        for (file, number) in [("01", 1), ("02", 2), ("203 - The Ferry", 3)] {
+            let e = episode(&format!("Paper Lanterns/Paper.Lanterns.S02E01.720p-GRP/{file}.mkv"));
+            assert_eq!((e.season, e.episode), (2, Some(number)), "{file}");
+        }
+        // An episode without a title of its own.
+        let e = episode("Paper Lanterns/Paper Lanterns - S01E14 - Episode 14 WEBRip-1080p/grp-pl114.mkv");
+        assert_eq!((e.season, e.episode, e.title.as_deref()), (1, Some(14), Some("Episode 14")));
+        // Season and episode run together, and a number in the show's name.
+        let e = episode("Paper Lanterns/Paper.Lanterns.S04E42.720p-GRP/442_pl.mkv");
+        assert_eq!((e.season, e.episode), (4, Some(42)));
+        let e = episode("12 Lanterns/12.Lanterns.S01E02.720p-GRP/12.lanterns.102-grp.mkv");
+        assert_eq!((e.season, e.episode), (1, Some(2)));
 
         // Not the folder of a season, of several episodes, or further up.
         for folder in [
