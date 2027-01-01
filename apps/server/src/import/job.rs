@@ -1470,9 +1470,10 @@ impl Run {
         // import made are scanned for their files only, and Plex's matches
         // go on them, so the fetch looks titles up by Plex's ids rather than
         // searching by their names.
-        let (matches, titles) = self.match_as_scanned(&paired, &folders).await?;
+        let (mut matches, titles) = self.match_as_scanned(&paired, &folders).await?;
         let pley_libraries: Vec<i64> = paired.iter().map(|p| p.library_id).collect();
         let index = Index::load(&self.state.db, &pley_libraries).await?;
+        let (index, _) = self.split(bring, &pley_libraries, &titles, index, &mut matches, None).await?;
         self.bring(bring, &paired, &people, &titles, &index, &matches).await?;
         self.importer.set(&self.state, self.admin, |p| p.first_pass_done = true);
         for person in &people {
@@ -1499,14 +1500,68 @@ impl Run {
             titles.push(self.find(library, &index, &folders, &mut again).await?);
             self.advance(1);
         }
+        let (index, split) = self.split(bring, &pley_libraries, &titles, index, &mut again, Some(&matches)).await?;
         let found = again.since(&matches);
+        let mut brought = Ok(());
         if !found.is_empty() {
-            self.bring(bring, &paired, &people, &titles, &index, &found).await?;
+            brought = self.bring(bring, &paired, &people, &titles, &index, &found).await;
+        }
+        // No fetch follows this time, whether or not all of it was brought.
+        for id in split {
+            if let Err(e) = self.state.metadata.refresh_unmerged(id).await {
+                tracing::warn!("metadata for title {id}, split by the Plex import, failed: {e:#}");
+            }
+        }
+        brought?;
+        if !found.is_empty() {
             for person in &people {
                 self.state.events.send(ServerEvent::OwnLibrariesChanged { user_id: person.user_id });
             }
         }
         Ok(())
+    }
+
+    /// Splits the titles Pley merged by its match ([`crate::library::merge`])
+    /// of which Plex has one matched otherwise, before anything is brought:
+    /// each of Plex's then finds the one with its own files. Fix Match would
+    /// split them in the middle, and give one what another has in Plex. Not
+    /// for titles found `before`, which were brought theirs already. Returns
+    /// the index as it is after, and the titles made.
+    async fn split(
+        &mut self,
+        bring: Bring,
+        libraries: &[i64],
+        titles: &[Titles],
+        index: Index,
+        matches: &mut Matches,
+        before: Option<&Matches>,
+    ) -> ImportResult<(Index, Vec<i64>)> {
+        let mut made = Vec::new();
+        if !bring.edits || !self.state.metadata.tmdb_enabled() {
+            return Ok((index, made));
+        }
+        let matched = || titles.iter().flat_map(|t| &t.ids).filter_map(|ids| Some((ids.key.as_str(), ids.tmdb?)));
+        let mut split = HashSet::new();
+        for (key, tmdb) in matched().filter(|(key, _)| before.is_none_or(|before| before.get(key).is_none())) {
+            let Some(id) = matches.get(key).filter(|id| index.is_merged(*id) && !split.contains(id)) else { continue };
+            if index.tmdb(id).is_none_or(|ours| ours == tmdb) || fixed_in_pley(&self.state.db, id).await? {
+                continue;
+            }
+            self.cancelled()?;
+            match self.state.metadata.split_title(id).await {
+                Ok(titles) => {
+                    made.extend(titles);
+                    split.insert(id);
+                }
+                Err(e) => tracing::debug!("the Plex import couldn't split title {id}: {e:#}"),
+            }
+        }
+        if split.is_empty() {
+            return Ok((index, made));
+        }
+        let now = Index::load(&self.state.db, libraries).await?;
+        matches.follow(&split, &index, &now, matched());
+        Ok((now, made))
     }
 
     /// What the import brings for the titles in `matches`, as `bring` says.
@@ -2389,7 +2444,7 @@ impl Run {
             .fetch_optional(&db.read)
             .await?;
             let Some(fetched) = fetched else { continue };
-            if fixed_in_pley(&db, id).await? {
+            if matches.is_unclear(id) || fixed_in_pley(&db, id).await? {
                 continue;
             }
             if !fetched {

@@ -12,7 +12,7 @@
 //! track found inside them.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use unicode_normalization::{UnicodeNormalization, is_nfc};
@@ -128,6 +128,9 @@ pub struct Index {
     ids: HashMap<(i64, String, &'static str, String), i64>,
     /// A season's or an episode's place: (parent, number) to the item.
     children: HashMap<(i64, i64), i64>,
+    /// Movies and shows that others went into, matched to the same title
+    /// (`library::merge`): Plex may have them as several.
+    merged: HashSet<i64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -177,6 +180,13 @@ impl Index {
                 }
             }
         }
+        let merged: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT item_id FROM item_aliases WHERE library_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(&list)
+        .fetch_all(&db.read)
+        .await?;
+        index.merged.extend(merged);
         Ok(index)
     }
 
@@ -187,9 +197,25 @@ impl Index {
 
     /// The item of a file Plex lists, by its path and size, in `library`.
     pub fn by_file(&self, library: i64, folders: &[Folder], file: &str, size: Option<i64>) -> Option<i64> {
-        let path = map_path(folders, file)?;
-        let (item, known) = self.files.get(&library)?.get(nfc(&path).as_ref())?;
-        size.is_none_or(|s| s == *known).then_some(*item)
+        self.file(library, folders, file, size).map(|(item, _)| item)
+    }
+
+    /// That item, and the file's path as the index has it.
+    fn file(&self, library: i64, folders: &[Folder], file: &str, size: Option<i64>) -> Option<(i64, String)> {
+        let path = nfc(&map_path(folders, file)?).into_owned();
+        let (item, known) = self.files.get(&library)?.get(&path)?;
+        size.is_none_or(|s| s == *known).then_some((*item, path))
+    }
+
+    /// Whether others went into movie or show `item`.
+    pub fn is_merged(&self, item: i64) -> bool {
+        self.merged.contains(&item)
+    }
+
+    /// The movie or show `item` is, or is in.
+    fn title(&self, item: i64) -> i64 {
+        let (parent, grandparent) = self.parents(item);
+        grandparent.or(parent).unwrap_or(item)
     }
 
     /// The movie or show `item` is by its ids, in `library`.
@@ -221,6 +247,20 @@ impl Index {
 #[derive(Default, Clone)]
 pub struct Matches {
     found: HashMap<String, i64>,
+    /// Of those in a title others went into, the file each was found by.
+    by: HashMap<String, FoundBy>,
+    /// Titles Plex has as several, with different matches, which Pley
+    /// couldn't tell apart ([`Self::follow`]).
+    unclear: HashSet<i64>,
+}
+
+/// A file, by its library and path, of an item or of one in it: how many
+/// levels above the file's own item it is.
+#[derive(Clone)]
+struct FoundBy {
+    library: i64,
+    path: String,
+    above: usize,
 }
 
 impl Matches {
@@ -243,7 +283,46 @@ impl Matches {
     /// What's been found since `before`, which these matches grew from.
     pub fn since(&self, before: &Matches) -> Matches {
         let found = self.found.iter().filter(|(key, _)| !before.found.contains_key(*key));
-        Matches { found: found.map(|(key, id)| (key.clone(), *id)).collect() }
+        Matches {
+            found: found.map(|(key, id)| (key.clone(), *id)).collect(),
+            by: self.by.clone(),
+            unclear: self.unclear.clone(),
+        }
+    }
+
+    /// Once the titles `split` were split again, what was found in them is
+    /// what its file is of `now`: each of Plex's titles the one that has its
+    /// own files. `was` is the index from before. `titles` are the movies and
+    /// shows of Plex's with their TMDB ids.
+    pub fn follow<'a>(
+        &mut self,
+        split: &HashSet<i64>,
+        was: &Index,
+        now: &Index,
+        titles: impl Iterator<Item = (&'a str, i64)>,
+    ) {
+        for (key, by) in &self.by {
+            let Some(found) = self.found.get_mut(key).filter(|id| split.contains(&was.title(**id))) else { continue };
+            let Some((item, _)) = now.files.get(&by.library).and_then(|files| files.get(&by.path)) else { continue };
+            let (parent, grandparent) = now.parents(*item);
+            if let Some(id) = [Some(*item), parent, grandparent][by.above] {
+                *found = id;
+            }
+        }
+        let mut matched: HashMap<i64, i64> = HashMap::new();
+        for (key, tmdb) in titles {
+            if let Some(id) = self.get(key).filter(|id| split.contains(id))
+                && *matched.entry(id).or_insert(tmdb) != tmdb
+            {
+                self.unclear.insert(id);
+            }
+        }
+    }
+
+    /// Whether Plex has movie or show `item` as several titles, which
+    /// [`Self::follow`] couldn't tell apart.
+    pub fn is_unclear(&self, item: i64) -> bool {
+        self.unclear.contains(&item)
     }
 
     /// Finds `item`, and its parents through it: an episode's season and
@@ -253,14 +332,14 @@ impl Matches {
         // its own: Plex lists a file named for a range (S05E10-E21) under
         // every episode in it, and a two-episode file is Pley's item for
         // its first.
-        let files: Vec<i64> =
-            item.files().filter_map(|(file, size)| index.by_file(library, folders, file, size)).collect();
+        let files: Vec<(i64, String)> =
+            item.files().filter_map(|(file, size)| index.file(library, folders, file, size)).collect();
         let number = |id: &i64| index.items.get(id).and_then(|p| p.idx);
-        let nearest = item
-            .index
-            .and_then(|own| files.iter().filter(|id| number(id).is_some_and(|n| n <= own)).max_by_key(|id| number(id)));
-        let by_file = nearest.or(files.first()).copied();
-        let found = by_file.or_else(|| match item.kind.as_str() {
+        let nearest = item.index.and_then(|own| {
+            files.iter().filter(|(id, _)| number(id).is_some_and(|n| n <= own)).max_by_key(|(id, _)| number(id))
+        });
+        let by_file = nearest.or(files.first());
+        let found = by_file.map(|(id, _)| *id).or_else(|| match item.kind.as_str() {
             "movie" | "show" => index.by_ids(library, &item.kind, item),
             "season" => {
                 let show = self.get(item.parent_rating_key.as_deref()?)?;
@@ -276,6 +355,13 @@ impl Matches {
         let found = found?;
         self.insert(&item.rating_key, found);
         let (parent, grandparent) = index.parents(found);
+        if let Some((_, path)) = by_file.filter(|_| index.is_merged(index.title(found))) {
+            let keys = [Some(&item.rating_key), item.parent_rating_key.as_ref(), item.grandparent_rating_key.as_ref()];
+            for (above, key) in keys.into_iter().enumerate() {
+                let Some(key) = key else { continue };
+                self.by.entry(key.clone()).or_insert_with(|| FoundBy { library, path: path.clone(), above });
+            }
+        }
         for (key, id) in [(&item.parent_rating_key, parent), (&item.grandparent_rating_key, grandparent)] {
             if let (Some(key), Some(id)) = (key, id) {
                 self.found.entry(key.clone()).or_insert(id);
