@@ -79,6 +79,9 @@ static SXXEYY: LazyLock<Regex> = LazyLock::new(|| {
 /// `E02`).
 static LAST_EPISODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:[ ._]*-[ ._]*e?|[ ._]*e)(\d{1,4})").unwrap());
+/// More episodes, in a way a file's name isn't read for (`~10`, ` to 10`, `+02`).
+static MORE_EPISODES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^[ ._]*(?:[~–&+]|to[ ._])[ ._]*e?(\d{1,4})").unwrap());
 static NXNN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(\d{1,2})x(\d{2,3})(?:[^0-9]|$)").unwrap());
 /// A film's year right after its title: ` (2018)`, `.2018.`. After a dash
@@ -458,14 +461,29 @@ fn names_episode(stem: &str) -> bool {
     [&*SEASON_EPISODE, &*SXXEYY, &*NXNN, &*DATE].into_iter().any(|re| re.is_match(&name))
 }
 
+/// Whether the number that ends at the start of `after` can be an episode's:
+/// not a picture's size or a word's (`1080p`, `4K`, `2nd`).
+fn ends_a_number(after: &str) -> bool {
+    !after.starts_with(|c: char| c.is_alphanumeric() && !matches!(c, 'e' | 'E' | 'v' | 'V'))
+}
+
 /// Whether a folder's name says which episode its file is: one, or two in a
-/// row (`Show.S01E01E02`). With more (`Show.S01E01-E10`), each has a file.
-fn names_a_files_episode(folder: &str) -> bool {
+/// row (`Show.S01E01E02`). With more (`Show.S01E01-E10`), each has a file. In
+/// a show's own folder (`shows`), a number that starts the name is the show's
+/// (`10x10`).
+fn names_a_files_episode(folder: &str, shows: bool) -> bool {
     let name = strip_brackets(folder);
     let numbers = [&*SEASON_EPISODE, &*SXXEYY, &*NXNN];
     let Some(c) = numbers.into_iter().find_map(|re| re.captures(&name)) else { return false };
+    if shows && !name[..c.get(1).unwrap().start()].contains(char::is_alphanumeric) {
+        return false;
+    }
     let mut rest = &name[c.get(2).unwrap().end()..];
-    if let Some(last) = LAST_EPISODE.captures(rest) {
+    let number_after = |re: &Regex| re.captures(rest).filter(|c| ends_a_number(&rest[c.get(0).unwrap().end()..]));
+    if number_after(&MORE_EPISODES).is_some() {
+        return false;
+    }
+    if let Some(last) = number_after(&LAST_EPISODE) {
         if last[1].parse::<i32>().ok() != c[2].parse::<i32>().ok().map(|first| first + 1) {
             return false;
         }
@@ -488,7 +506,7 @@ pub(super) fn parse_hinted_episode(path: &Path, root: &Path, hint: Option<&FileH
     // (`Show.S01E02.720p-GROUP/show.102.mkv`).
     if let Some(folder) = dirs.last()
         && !names_episode(&stem)
-        && names_a_files_episode(folder)
+        && names_a_files_episode(folder, dirs.len() == 1)
     {
         stem = folder.clone();
     }
@@ -531,9 +549,10 @@ pub(super) fn parse_hinted_episode(path: &Path, root: &Path, hint: Option<&FileH
         let m = c.get(0).unwrap();
         season = c[1].parse().ok();
         episode = c[2].parse().ok();
-        episode_end = c.get(3).and_then(|e| e.as_str().parse().ok()).filter(|e| Some(*e) > episode);
+        let last = c.get(3).filter(|last| ends_a_number(&clean_stem[last.end()..]));
+        episode_end = last.and_then(|e| e.as_str().parse().ok()).filter(|e| Some(*e) > episode);
         prefix = clean_stem[..m.start()].to_owned();
-        rest = clean_stem[m.end()..].to_owned();
+        rest = clean_stem[last.or(c.get(2)).unwrap().end()..].to_owned();
     } else if let Some(c) = NXNN.captures(&clean_stem) {
         let m = c.get(0).unwrap();
         season = c[1].parse().ok();
@@ -1439,6 +1458,18 @@ pub(crate) mod tests {
         let e = episode("Paper Lanterns/Paper.Lanterns.S01E12.720p-GRP/Paper Lanterns 2024-05-01.mkv");
         assert_eq!(e.air_date.as_deref(), Some("2024-05-01"));
 
+        // A picture's size is not the last of several episodes.
+        for folder in ["S01E02 - 1080p WEB-DL", "S01E02-720p-GRP", "1x02 - 1080p", "S01E02 - 4K"] {
+            let e = episode(&format!("Paper Lanterns/Paper Lanterns - {folder}/grp-pl102.mkv"));
+            assert_eq!((e.season, e.episode, e.episode_end, e.title), (1, Some(2), None, None), "{folder}");
+        }
+
+        // A show named like an episode, and a release's folder without its show's.
+        let e = episode("10x10/03.mkv");
+        assert_eq!((e.season, e.episode), (1, Some(3)));
+        let e = episode("Paper.Lanterns.S02E03.720p-GRP/grp-pl203.mkv");
+        assert_eq!((e.season, e.episode), (2, Some(3)));
+
         // Not the folder of a season, of several episodes, or further up.
         for folder in [
             "S01.720p-GRP",
@@ -1448,11 +1479,29 @@ pub(crate) mod tests {
             "1x01-1x10",
             "1x01-10",
             "Season 1 Episode 1-10",
+            "S01E01~10.720p",
+            "S01E01 to 10",
+            "S01E01+02",
             "S01E02/Other",
         ] {
             let e = episode(&format!("Paper Lanterns/Paper.Lanterns.{folder}/grp-pl.mkv"));
             assert_eq!(e.episode, None, "{folder}");
         }
+    }
+
+    #[test]
+    fn a_title_that_starts_with_a_number_is_not_more_episodes() {
+        for (name, title) in [
+            ("S01E02 - 1080p", None),
+            ("S01E02 - 31st Street WEBDL-1080p", Some("31st Street")),
+            ("S01E12 - 5th Period", Some("5th Period")),
+            ("S01E02 - 710N", Some("710N")),
+        ] {
+            let e = episode(&format!("Paper Lanterns/Season 1/Paper Lanterns - {name}.mkv"));
+            assert_eq!((e.episode_end, e.title.as_deref()), (None, title), "{name}");
+        }
+        let e = episode("Paper Lanterns/Season 1/Paper Lanterns - S01E02-03v2.mkv");
+        assert_eq!((e.episode, e.episode_end), (Some(2), Some(3)));
     }
 
     #[test]
