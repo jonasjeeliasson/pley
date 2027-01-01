@@ -1457,7 +1457,7 @@ impl Run {
         self.check(&choices, &sections).await?;
         let paired = self.libraries(&choices, &sections).await?;
         self.paired = paired.iter().map(|p| p.library_id).collect();
-        // Scans don't merge copies of a movie (a title's id going) while what
+        // Scans don't merge copies of a title (its id going) while what
         // was done with the titles found is brought; the fetch's scan does.
         let merges_held = self.state.scanner.hold_merges(&self.paired);
         // Profiles come with their limits before anything else, so a

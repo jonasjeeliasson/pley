@@ -30,7 +30,8 @@ use tokio::sync::mpsc;
 
 use super::nfo::{self, Nfo, NfoFields, NfoIds, NfoKind};
 use super::parse::{
-    AudiobookName, EpisodeName, parse_audiobook, parse_hinted_episode, parse_movie, parse_track, show_dir,
+    AudiobookName, EpisodeName, parse_audiobook, parse_episode, parse_hinted_episode, parse_movie, parse_track,
+    show_dir,
 };
 use super::plexmatch::{self, PlexMatches, ShowHint};
 use super::scope::{MOST_PATHS, Scope};
@@ -191,7 +192,7 @@ pub struct Scanner {
     failures: Mutex<ScanFailures>,
     /// What the last scan of all of each library couldn't reach.
     unreached: Mutex<HashMap<i64, Unreached>>,
-    /// Libraries whose scans leave copies of a movie unmerged
+    /// Libraries whose scans leave copies of a title unmerged
     /// ([`super::merge`]) and show folders in their shows ([`super::shows`]),
     /// while an import holds the ids of their titles (see [`MergesHeld`]).
     merges_held: Mutex<HashSet<i64>>,
@@ -215,7 +216,7 @@ impl Drop for Adding {
     }
 }
 
-/// Holds off merging copies of a movie, and moving show folders to other
+/// Holds off merging copies of a title, and moving show folders to other
 /// shows, in libraries after their scans until dropped (see
 /// [`Scanner::hold_merges`]).
 pub struct MergesHeld {
@@ -404,7 +405,7 @@ impl Scanner {
         Adding { scanner: self.clone(), library: library_id }
     }
 
-    /// Scans of `libraries` leave copies of a movie unmerged, and show
+    /// Scans of `libraries` leave copies of a title unmerged, and show
     /// folders in their shows, until the answer is dropped: an import's,
     /// while it brings what was done with the titles it found by their ids.
     pub fn hold_merges(self: &Arc<Self>, libraries: &[i64]) -> MergesHeld {
@@ -745,13 +746,15 @@ impl Scanner {
             }
             self.events.send(ServerEvent::LibraryChanged { library_id });
         }
-        // Copies of a movie matched to the same title (by TMDB, or by their
-        // NFO files without it) become one movie.
-        if (lib.kind() == LibraryKind::Movies || lib.is_mixed()) && !self.merges_held.lock().contains(&library_id) {
-            match super::merge::same_movies(&self.db, library_id).await {
+        // Copies of a movie or show matched to the same title (by TMDB, or by
+        // their NFO files without it) become one.
+        if matches!(lib.kind(), LibraryKind::Movies | LibraryKind::Shows)
+            && !self.merges_held.lock().contains(&library_id)
+        {
+            match super::merge::same_titles(&self.db, library_id).await {
                 Ok(merged) if !merged.is_empty() => self.events.send(ServerEvent::LibraryChanged { library_id }),
                 Ok(_) => {}
-                Err(err) => tracing::warn!("merging copies of the same movie in library {library_id} failed: {err}"),
+                Err(err) => tracing::warn!("merging copies of the same title in library {library_id} failed: {err}"),
             }
         }
         // Now that new titles are matched, those that came back get what
@@ -1998,15 +2001,12 @@ impl<'a> Writer<'a> {
         // its name makes.
         let show_key = match name.show_dir.as_ref().and_then(|dir| self.shows.get(dir)) {
             Some(key) => key.clone(),
-            None => super::shows::name_key(&name.show, name.show_year, name.show_tmdb_id),
+            None => {
+                let key = super::shows::name_key(&name.show, name.show_year, name.show_tmdb_id);
+                super::shows::merged_key(conn, self.library_id, &key).await?.unwrap_or(key)
+            }
         };
-        let mut show = NewItem::new("show", show_key, name.show.clone());
-        show.year = name.show_year;
-        show.tmdb_id = name.show_tmdb_id;
-        show.tvdb_id = name.show_tvdb_id;
-        show.imdb_id = name.show_imdb_id.clone();
-        show.path = name.show_dir.as_deref().map(path_str);
-        let show_id = self.container(conn, show).await?;
+        let show_id = self.container(conn, show_item(show_key, &name)).await?;
 
         let mut season =
             NewItem::new("season", format!("season:{show_id}:{}", name.season), season_title(name.season.into()));
@@ -2317,6 +2317,54 @@ pub(super) async fn movie_for_file(
     item.imdb_id = name.imdb_id;
     item.path = path.parent().filter(|p| *p != root).map(path_str);
     upsert_item(conn, library_id, &item).await
+}
+
+fn show_item(key: String, name: &EpisodeName) -> NewItem {
+    let mut show = NewItem::new("show", key, name.show.clone());
+    show.year = name.show_year;
+    show.tmdb_id = name.show_tmdb_id;
+    show.tvdb_id = name.show_tvdb_id;
+    show.imdb_id = name.show_imdb_id.clone();
+    show.path = name.show_dir.as_deref().map(path_str);
+    show
+}
+
+/// The same episode as `episode`, in the show `show_key` that the file at
+/// `path` goes to ([`super::merge::split_show`]).
+pub(super) async fn episode_apart(
+    conn: &mut SqliteConnection,
+    library_id: i64,
+    path: &Path,
+    root: &Path,
+    show_key: String,
+    episode: i64,
+) -> sqlx::Result<super::merge::Place> {
+    let name = parse_episode(path, root);
+    let show_id = upsert_item(conn, library_id, &show_item(show_key, &name)).await?;
+    // What comes after the id of the show or season in a key.
+    let rest = |key: &str| key.splitn(3, ':').nth(2).unwrap_or_default().to_owned();
+    let (key, number): (String, i32) =
+        sqlx::query_as("SELECT s.key, s.idx FROM items e JOIN items s ON s.id = e.parent_id WHERE e.id = ?")
+            .bind(episode)
+            .fetch_one(&mut *conn)
+            .await?;
+    let mut season = NewItem::new("season", format!("season:{show_id}:{}", rest(&key)), season_title(number.into()));
+    season.parent_id = Some(show_id);
+    season.idx = Some(number);
+    season.path = name.season_dir.as_deref().map(path_str);
+    let season_id = upsert_item(conn, library_id, &season).await?;
+    let (key, number, duration): (String, Option<i32>, Option<i64>) =
+        sqlx::query_as("SELECT key, idx, duration_ms FROM items WHERE id = ?")
+            .bind(episode)
+            .fetch_one(&mut *conn)
+            .await?;
+    let mut item = NewItem::new("episode", format!("episode:{season_id}:{}", rest(&key)), episode_title(&name, path));
+    item.parent_id = Some(season_id);
+    item.grandparent_id = Some(show_id);
+    item.idx = number;
+    item.duration_ms = duration;
+    let id = upsert_item(conn, library_id, &item).await?;
+    Ok([Some(id), Some(season_id), Some(show_id)])
 }
 
 async fn upsert_item(conn: &mut SqliteConnection, library_id: i64, item: &NewItem) -> sqlx::Result<i64> {
@@ -2879,7 +2927,7 @@ async fn cleanup_orphans(
     Ok(())
 }
 
-async fn update_counts(conn: &mut SqliteConnection, library_id: i64) -> sqlx::Result<()> {
+pub(super) async fn update_counts(conn: &mut SqliteConnection, library_id: i64) -> sqlx::Result<()> {
     // `+kind` and `INDEXED BY`: children are counted through the parent
     // indexes. Before the first `PRAGMA optimize`, or with the statistics of
     // a library of movies alone, SQLite would otherwise go through every
@@ -3257,6 +3305,17 @@ impl ItemIds {
             || same(&self.imdb_id, &other.imdb_id)
             || same(&self.tvdb_id, &other.tvdb_id)
             || same(&self.tvmaze_id, &other.tvmaze_id)
+    }
+
+    /// Whether two titles were matched to the same one: the first source
+    /// whose id both have decides. TMDB and TheTVDB don't always agree on
+    /// what is one show.
+    pub(super) fn same_match(&self, other: &Self) -> bool {
+        let same = |a: Option<i64>, b: Option<i64>| a.zip(b).map(|(a, b)| a == b);
+        same(self.tmdb_id, other.tmdb_id)
+            .or_else(|| same(self.tvdb_id, other.tvdb_id))
+            .or_else(|| same(self.tvmaze_id, other.tvmaze_id))
+            .unwrap_or(false)
     }
 
     /// Whether the two have different ids of the same kind: they name

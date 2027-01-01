@@ -9,6 +9,11 @@ describes how they are made.
 
 ## [Unreleased]
 
+### Fixed
+
+- A show whose folders have different names, such as `Show (2022)` and `Show`,
+  is listed once when both are matched to the same title.
+
 ## [0.2.2] - 2027-01-01
 
 ### Added

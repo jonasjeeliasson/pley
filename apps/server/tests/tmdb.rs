@@ -1580,3 +1580,275 @@ async fn a_merged_movie_whose_own_copy_went_keeps_the_other() {
     assert_eq!(item["user_state"]["watched"], json!(true), "{item}");
     assert!(item["files"][0]["path"].as_str().unwrap().contains("1987"), "{item}");
 }
+
+/// The episodes of the library's shows matched to TMDB's Harbor Lights, as
+/// "season x episode" with how many versions each has, by show.
+async fn harbor_lights(app: &TestApp) -> Vec<(i64, Vec<(String, i64)>)> {
+    let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT s.id, n.idx || 'x' || e.idx, (SELECT COUNT(*) FROM media_files f WHERE f.item_id = e.id)
+         FROM items s JOIN items n ON n.parent_id = s.id AND n.kind = 'season'
+         JOIN items e ON e.parent_id = n.id AND e.grandparent_id = s.id
+         WHERE s.kind = 'show' AND s.tmdb_id = 9001 ORDER BY s.id, n.idx, e.idx",
+    )
+    .fetch_all(&app.state.db.read)
+    .await
+    .unwrap();
+    let mut shows: Vec<(i64, Vec<(String, i64)>)> = Vec::new();
+    for (show, episode, files) in rows {
+        match shows.last_mut().filter(|(id, _)| *id == show) {
+            Some((_, episodes)) => episodes.push((episode, files)),
+            None => shows.push((show, vec![(episode, files)])),
+        }
+    }
+    shows
+}
+
+fn episodes(list: &[(&str, i64)]) -> Vec<(String, i64)> {
+    list.iter().map(|(episode, files)| ((*episode).to_owned(), *files)).collect()
+}
+
+/// As [`rescan`], writing every file again when `force`.
+async fn scan_again(app: &TestApp, admin: &str, library: i64, force: bool) {
+    app.post(&format!("/api/libraries/{library}/scan"), admin, json!({"force": force})).await;
+    app.wait_for_scans().await;
+}
+
+/// A show in two folders, only one of whose names has the year (and an id),
+/// is one show once both are matched to the same title: an episode both have
+/// has two versions, and what was done with either stays. Later scans keep
+/// it one, with what comes into either folder; fixing its match lets the
+/// other folder go, until that one's is fixed to the same title.
+#[tokio::test]
+async fn folders_matched_to_the_same_title_are_one_show() {
+    let (app, _tmdb, admin, _) = world().await;
+    for file in [
+        "tv/Harbor Lights (2019) [tvdbid-123456]/Season 01/Harbor Lights - S01E01.mkv",
+        "tv/Harbor Lights (2019) [tvdbid-123456]/Season 01/Harbor Lights - S01E02.mkv",
+    ] {
+        app.media_file(file, 1024);
+    }
+    let tv = app.library(&admin, "TV", "shows", "tv").await;
+    for file in [
+        "Harbor.Lights.S01E02.720p.WEB-GROUP/Harbor.Lights.S01E02.720p.WEB-GROUP.mkv",
+        "Harbor.Lights.S01E03.720p.WEB-GROUP/Harbor.Lights.S01E03.720p.WEB-GROUP.mkv",
+        "Harbor.Lights.S02E01.720p.WEB-GROUP/Harbor.Lights.S02E01.720p.WEB-GROUP.mkv",
+    ] {
+        app.media_file(&format!("tv/Harbor.Lights/{file}"), 2048);
+    }
+    rescan(&app, &admin, tv).await;
+    // Without a key, nothing tells them apart from two shows.
+    let shows: Vec<i64> = sqlx::query_scalar("SELECT id FROM items WHERE kind = 'show' ORDER BY id")
+        .fetch_all(&app.state.db.read)
+        .await
+        .unwrap();
+    let [first, second] = shows[..] else { panic!("{shows:?}") };
+    let episode = |show: i64, season: i64, number: i64| {
+        let db = app.state.db.read.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT e.id FROM items e JOIN items n ON n.id = e.parent_id
+                 WHERE e.grandparent_id = ? AND n.idx = ? AND e.idx = ?",
+            )
+            .bind(show)
+            .bind(season)
+            .bind(number)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    for (season, number) in [(1, 2), (2, 1)] {
+        let id = episode(second, season, number).await;
+        let watched = app.post(&format!("/api/items/{id}/watched"), &admin, json!({})).await;
+        assert_eq!(watched.status, StatusCode::NO_CONTENT);
+    }
+    assert!(app.put(&format!("/api/watchlist/{second}"), &admin, json!({})).await.status.is_success());
+
+    use_key(&app, &admin, KEY).await;
+    let whole = [(first, episodes(&[("1x1", 1), ("1x2", 2), ("1x3", 1), ("2x1", 1)]))];
+    assert_eq!(harbor_lights(&app).await, whole);
+    assert_eq!(app.get(&format!("/api/items/{second}"), &admin).await.status, StatusCode::NOT_FOUND);
+    let show = app.get(&format!("/api/items/{first}"), &admin).await.body;
+    assert_eq!(show["in_watchlist"], json!(true), "{show}");
+    let counts: (i64, i64) = sqlx::query_as("SELECT leaf_count, child_count FROM items WHERE id = ?")
+        .bind(first)
+        .fetch_one(&app.state.db.read)
+        .await
+        .unwrap();
+    assert_eq!(counts, (4, 2));
+    for (season, number, watched) in [(1, 1, false), (1, 2, true), (1, 3, false), (2, 1, true)] {
+        let id = episode(first, season, number).await;
+        let item = app.get(&format!("/api/items/{id}"), &admin).await.body;
+        assert_eq!(item["user_state"]["watched"].as_bool().unwrap_or(false), watched, "{season}x{number}: {item}");
+    }
+
+    // Scans that write its files again, and find new ones in either folder.
+    app.media_file(
+        "tv/Harbor.Lights/Harbor.Lights.S01E03.720p.WEB-GROUP/Harbor.Lights.S01E03.720p.WEB-GROUP.mkv",
+        4096,
+    );
+    scan_again(&app, &admin, tv, true).await;
+    assert_eq!(harbor_lights(&app).await, whole);
+    app.media_file(
+        "tv/Harbor.Lights/Harbor.Lights.S02E02.720p.WEB-GROUP/Harbor.Lights.S02E02.720p.WEB-GROUP.mkv",
+        2048,
+    );
+    app.media_file("tv/Harbor Lights (2019) [tvdbid-123456]/Season 02/Harbor Lights - S02E01.mkv", 1024);
+    rescan(&app, &admin, tv).await;
+    let more = [(first, episodes(&[("1x1", 1), ("1x2", 2), ("1x3", 1), ("2x1", 2), ("2x2", 1)]))];
+    assert_eq!(harbor_lights(&app).await, more);
+
+    // Fixed to the title it has, the other folder goes, and stays apart.
+    let fixed = app.post(&format!("/api/items/{first}/match"), &admin, json!({"tmdb_id": 9001})).await;
+    assert_eq!((fixed.status, &fixed.body["id"]), (StatusCode::OK, &json!(first)), "{:?}", fixed.body);
+    for force in [false, true] {
+        let apart = harbor_lights(&app).await;
+        assert_eq!(apart.len(), 2, "{apart:?}");
+        assert_eq!(apart[0], (first, episodes(&[("1x1", 1), ("1x2", 1), ("2x1", 1)])));
+        assert_eq!(apart[1].1, episodes(&[("1x2", 1), ("1x3", 1), ("2x1", 1), ("2x2", 1)]));
+        scan_again(&app, &admin, tv, force).await;
+    }
+
+    // Until it is fixed to that title too.
+    let other = harbor_lights(&app).await[1].0;
+    let fixed = app.post(&format!("/api/items/{other}/match"), &admin, json!({"tmdb_id": 9001})).await;
+    assert_eq!((fixed.status, &fixed.body["id"]), (StatusCode::OK, &json!(first)), "{:?}", fixed.body);
+    assert_eq!(harbor_lights(&app).await, more);
+}
+
+/// Folders whose own ids differ, matched to one title all the same, don't
+/// become two shows again at each scan; and the show keeps what is left of
+/// it when the folder it is named after goes.
+#[tokio::test]
+async fn a_merged_show_stays_one_whatever_its_folders_ids() {
+    let (app, _tmdb, admin, _) = world().await;
+    use_key(&app, &admin, KEY).await;
+    app.media_file("tv/Harbor Lights {tvdb-1}/Season 01/Harbor Lights - S01E01.mkv", 1024);
+    app.media_file("tv/Harbor.Lights {tvdb-2}/Season 01/Harbor Lights - S01E02.mkv", 1024);
+    let tv = app.library(&admin, "TV", "shows", "tv").await;
+    let merged = harbor_lights(&app).await;
+    assert_eq!(merged.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>(), [episodes(&[("1x1", 1), ("1x2", 1)])]);
+    for force in [false, true] {
+        let last: i64 = sqlx::query_scalar("SELECT last FROM item_ids").fetch_one(&app.state.db.read).await.unwrap();
+        scan_again(&app, &admin, tv, force).await;
+        assert_eq!(harbor_lights(&app).await, merged);
+        let now: i64 = sqlx::query_scalar("SELECT last FROM item_ids").fetch_one(&app.state.db.read).await.unwrap();
+        assert_eq!(now, last, "no show was made and merged again");
+    }
+    std::fs::remove_dir_all(app.media_path("tv/Harbor Lights {tvdb-1}")).unwrap();
+    for _ in 0..2 {
+        rescan(&app, &admin, tv).await;
+        assert_eq!(harbor_lights(&app).await, [(merged[0].0, episodes(&[("1x2", 1)]))]);
+    }
+}
+
+/// A merged show whose own folder went keeps the folder left, and what was
+/// done with it, through a fix of its match and the scans after it.
+#[tokio::test]
+async fn a_merged_show_whose_own_folder_went_keeps_the_other() {
+    let (app, _tmdb, admin, _) = world().await;
+    use_key(&app, &admin, KEY).await;
+    app.media_file("tv/Harbor Lights (2019)/Season 01/Harbor Lights - S01E01.mkv", 1024);
+    let tv = app.library(&admin, "TV", "shows", "tv").await;
+    app.media_file("tv/Harbor.Lights/Season 01/Harbor Lights - S01E02.mkv", 1024);
+    rescan(&app, &admin, tv).await;
+    let merged = harbor_lights(&app).await;
+    assert_eq!(merged.len(), 1, "{merged:?}");
+    let show = merged[0].0;
+    std::fs::remove_dir_all(app.media_path("tv/Harbor Lights (2019)")).unwrap();
+    rescan(&app, &admin, tv).await;
+    let left = [(show, episodes(&[("1x2", 1)]))];
+    assert_eq!(harbor_lights(&app).await, left);
+    let episode: i64 = sqlx::query_scalar("SELECT id FROM items WHERE kind = 'episode' AND grandparent_id = ?")
+        .bind(show)
+        .fetch_one(&app.state.db.read)
+        .await
+        .unwrap();
+    let watched = app.post(&format!("/api/items/{episode}/watched"), &admin, json!({})).await;
+    assert_eq!(watched.status, StatusCode::NO_CONTENT);
+
+    let fixed = app.post(&format!("/api/items/{show}/match"), &admin, json!({"tmdb_id": 9001})).await;
+    assert_eq!((fixed.status, &fixed.body["id"]), (StatusCode::OK, &json!(show)), "{:?}", fixed.body);
+    assert_eq!(harbor_lights(&app).await, left);
+    for force in [false, true] {
+        scan_again(&app, &admin, tv, force).await;
+        assert_eq!(harbor_lights(&app).await, left);
+        let item = app.get(&format!("/api/items/{episode}"), &admin).await.body;
+        assert_eq!(item["user_state"]["watched"], json!(true), "{item}");
+    }
+}
+
+/// Fixing the match of a merged show lets go what each name of a folder or
+/// loose file made, at once: also with a `.plexmatch` file in the folder.
+#[tokio::test]
+async fn a_merged_show_lets_every_other_go() {
+    let (app, _tmdb, admin, _) = world().await;
+    use_key(&app, &admin, KEY).await;
+    app.media_file("tv/Harbor Lights (2019)/Season 01/Harbor Lights - S01E01.mkv", 1024);
+    let tv = app.library(&admin, "TV", "shows", "tv").await;
+    app.media_file("tv/Harbor.Lights/Season 02/Harbor Lights - S02E01.mkv", 1024);
+    std::fs::write(app.media_path("tv/Harbor.Lights/.plexmatch"), "tmdbid: 9001\n").unwrap();
+    app.media_file("tv/Harbor.Lights.(2018).S01E01.mkv", 1024);
+    app.media_file("tv/Harbor.Lights.(2018).S01E02.mkv", 1024);
+    rescan(&app, &admin, tv).await;
+    let merged = harbor_lights(&app).await;
+    assert_eq!(merged.len(), 1, "{merged:?}");
+    let (show, all) = merged[0].clone();
+    assert_eq!(all, episodes(&[("1x1", 2), ("1x2", 1), ("2x1", 1)]));
+    let ids = "SELECT e.id FROM items e JOIN items n ON n.id = e.parent_id WHERE e.kind = 'episode' AND n.idx = 2";
+    let second: i64 = sqlx::query_scalar(ids).fetch_one(&app.state.db.read).await.unwrap();
+    let watched = app.post(&format!("/api/items/{second}/watched"), &admin, json!({})).await;
+    assert_eq!(watched.status, StatusCode::NO_CONTENT);
+
+    let fixed = app.post(&format!("/api/items/{show}/match"), &admin, json!({"tmdb_id": 9002})).await;
+    assert_eq!(fixed.status, StatusCode::OK, "{:?}", fixed.body);
+    for force in [false, true] {
+        // The two let go were kept apart from the show, not from each other.
+        let others = harbor_lights(&app).await;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_files f JOIN items e ON e.id = f.item_id WHERE e.grandparent_id = ?",
+        )
+        .bind(show)
+        .fetch_one(&app.state.db.read)
+        .await
+        .unwrap();
+        assert_eq!(count, 1, "{others:?}");
+        let mut listed: Vec<_> = others.into_iter().flat_map(|(_, episodes)| episodes).collect();
+        listed.sort();
+        assert_eq!(listed, episodes(&[("1x1", 1), ("1x2", 1), ("2x1", 1)]));
+        let second: i64 = sqlx::query_scalar(ids).fetch_one(&app.state.db.read).await.unwrap();
+        let item = app.get(&format!("/api/items/{second}"), &admin).await.body;
+        assert_eq!(item["user_state"]["watched"], json!(true), "{item}");
+        scan_again(&app, &admin, tv, force).await;
+    }
+}
+
+/// Shows merged that only ids told apart, or whose first was of loose files,
+/// are two again after a fix of the match and the next scan, and stay so.
+#[tokio::test]
+async fn a_merged_show_is_let_go_by_ids_and_by_loose_files() {
+    for (first, second) in [
+        ("Harbor Lights {tvdb-1}/Season 01/Harbor Lights - S01E01.mkv", "Harbor.Lights {tvdb-2}/Season 01/S01E02.mkv"),
+        ("Harbor.Lights.(2018).S01E01.mkv", "Harbor.Lights/Season 01/S01E02.mkv"),
+    ] {
+        let (app, _tmdb, admin, _) = world().await;
+        use_key(&app, &admin, KEY).await;
+        app.media_file(&format!("tv/{first}"), 1024);
+        let tv = app.library(&admin, "TV", "shows", "tv").await;
+        app.media_file(&format!("tv/{second}"), 1024);
+        for _ in 0..2 {
+            rescan(&app, &admin, tv).await;
+            let merged = harbor_lights(&app).await;
+            assert_eq!(merged.len(), 1, "{first}: {merged:?}");
+        }
+        let show = harbor_lights(&app).await[0].0;
+        let fixed = app.post(&format!("/api/items/{show}/match"), &admin, json!({"tmdb_id": 9001})).await;
+        assert_eq!(fixed.status, StatusCode::OK, "{:?}", fixed.body);
+        for force in [false, true, false] {
+            scan_again(&app, &admin, tv, force).await;
+            let apart = harbor_lights(&app).await;
+            assert_eq!(apart.len(), 2, "{first}: {apart:?}");
+            assert_eq!(apart[0], (show, episodes(&[("1x1", 1)])), "{first}");
+        }
+    }
+}

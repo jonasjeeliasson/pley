@@ -5,7 +5,7 @@
 //! (`{tmdb-157336}`), else their title and year. When TMDB corrects a film's
 //! year or title, a download manager names the copies it fetches after with
 //! the new ones, and the copies would stay two movies that metadata matches
-//! to the same title. [`same_movies`] makes them one: the files and bonus
+//! to the same title. [`same_titles`] makes them one: the files and bonus
 //! material go to the movie added first (one keyed by its TMDB id before
 //! it), with what people did with either (watched, ratings, My List,
 //! playlists, collections, labels, hand edits, track and version choices).
@@ -14,29 +14,50 @@
 //!
 //! [`split`] undoes it when someone fixes the movie's match: each file goes
 //! back to the movie its own name makes, to be matched on its own. Those
-//! movies stay apart from it (`movies_apart`) even when matched to its title
+//! movies stay apart from it (`titles_apart`) even when matched to its title
 //! again: an automatic match that put two films together would do it again
 //! after the split. Fixing either's match by hand forgets that.
+//!
+//! Shows are told apart by their folders' names ([`super::shows`]), and those
+//! matched to the same entry, of whichever source describes them (TMDB,
+//! TheTVDB or TVmaze), are one show in the same way: the seasons
+//! and episodes only one has go to the other, and an episode both have is one
+//! with a version from each. [`split_show`] undoes it.
 
 use std::path::Path;
 
 use sqlx::SqliteConnection;
 
 use super::LibraryRow;
-use super::scanner::{ItemIds, movie_for_file, movie_key};
+use super::scanner::{ItemIds, episode_apart, movie_for_file, movie_key, update_counts};
+use super::shows::{name_key_of, show_key};
 use crate::db::Db;
 use crate::util::now;
 
-/// Merge the movies of a library that share a TMDB id, except those kept
-/// apart. Returns each movie merged with the movie it went into.
-pub async fn same_movies(db: &Db, library_id: i64) -> sqlx::Result<Vec<(i64, i64)>> {
-    // By TMDB id, the movie keyed by it first, then the first added.
-    let rows: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT tmdb_id, id FROM items
-         WHERE library_id = ?1 AND kind = 'movie' AND tmdb_id IN (
-             SELECT tmdb_id FROM items WHERE library_id = ?1 AND kind = 'movie' AND tmdb_id IS NOT NULL
-             GROUP BY tmdb_id HAVING COUNT(*) > 1)
-         ORDER BY tmdb_id, key NOT LIKE 'movie:tmdb:%', added_at, id",
+/// A movie or show, and the ids it was matched to.
+#[derive(sqlx::FromRow)]
+struct Matched {
+    id: i64,
+    kind: String,
+    #[sqlx(flatten)]
+    ids: ItemIds,
+}
+
+/// Merge the movies of a library that share a TMDB id, and its shows that
+/// share the id of a source ([`ItemIds::same_match`]), except those kept
+/// apart. Returns each title merged with the one it went into.
+pub async fn same_titles(db: &Db, library_id: i64) -> sqlx::Result<Vec<(i64, i64)>> {
+    // The titles keyed by their TMDB id first, then the first added. A movie
+    // and a show can have the same id.
+    let rows: Vec<Matched> = sqlx::query_as(
+        "WITH titles AS (SELECT * FROM items WHERE library_id = ? AND kind IN ('movie', 'show'))
+         SELECT id, kind, tmdb_id, imdb_id, tvdb_id, tvmaze_id FROM titles
+         WHERE (kind, tmdb_id) IN (SELECT kind, tmdb_id FROM titles GROUP BY kind, tmdb_id HAVING COUNT(*) > 1)
+            OR (kind = 'show' AND (
+                tvdb_id IN (SELECT tvdb_id FROM titles WHERE kind = 'show' GROUP BY tvdb_id HAVING COUNT(*) > 1)
+                OR tvmaze_id IN (SELECT tvmaze_id FROM titles WHERE kind = 'show'
+                                 GROUP BY tvmaze_id HAVING COUNT(*) > 1)))
+         ORDER BY kind, key NOT LIKE kind || ':tmdb:%', added_at, id",
     )
     .bind(library_id)
     .fetch_all(&db.read)
@@ -46,47 +67,115 @@ pub async fn same_movies(db: &Db, library_id: i64) -> sqlx::Result<Vec<(i64, i64
     }
     let mut merged = Vec::new();
     let mut tx = db.write.begin().await?;
-    // The movies of the TMDB id at hand that stay, which the next goes into:
-    // the first it may go into, or it stays too.
-    let mut tmdb = None;
-    let mut kept: Vec<i64> = Vec::new();
-    for (tmdb_id, id) in rows {
-        if tmdb != Some(tmdb_id) {
-            tmdb = Some(tmdb_id);
-            kept.clear();
-        }
+    // The titles that stay, which the next goes into: the first it may go
+    // into, or it stays too.
+    let mut kept: Vec<Matched> = Vec::new();
+    for title in rows {
+        let (id, kind) = (title.id, title.kind.as_str());
         let mut into = None;
-        for &movie in &kept {
-            if mergeable(&mut tx, library_id, movie, id).await? {
-                into = Some(movie);
+        for other in kept.iter().filter(|other| other.kind == kind && other.ids.same_match(&title.ids)) {
+            if mergeable(&mut tx, library_id, other.id, id).await? {
+                into = Some(other.id);
                 break;
             }
         }
         match into {
             Some(into) => {
+                if kind == "show" {
+                    merge_seasons(&mut tx, into, id).await?;
+                }
                 merge_into(&mut tx, into, id).await?;
-                tracing::info!("merged movie {id} into {into}, both TMDB {tmdb_id}");
+                tracing::info!("merged {kind} {id} into {into}, matched to the same title");
                 merged.push((id, into));
             }
-            None => kept.push(id),
+            None => kept.push(title),
         }
+    }
+    if !merged.is_empty() {
+        update_counts(&mut tx, library_id).await?;
     }
     tx.commit().await?;
     // Hand edits that came with the other copies show.
     let mut into: Vec<i64> = merged.iter().map(|&(_, into)| into).collect();
     into.sort_unstable();
     into.dedup();
-    crate::overrides::apply(db, &into).await?;
+    for id in into {
+        crate::overrides::apply_tree(db, id).await?;
+    }
     Ok(merged)
 }
 
-/// Whether movie `from` goes into `into`: still matched to the same title
+/// The seasons and episodes of show `from` go to show `into`: into the same
+/// season or episode when it has it, else as they are.
+async fn merge_seasons(conn: &mut SqliteConnection, into: i64, from: i64) -> sqlx::Result<()> {
+    for (season, same) in children(conn, "season", into, from).await? {
+        let Some(same) = same else {
+            sqlx::query("UPDATE items SET key = replace(key, ?, ?), parent_id = ? WHERE id = ?")
+                .bind(format!("season:{from}:"))
+                .bind(format!("season:{into}:"))
+                .bind(into)
+                .bind(season)
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("UPDATE items SET grandparent_id = ? WHERE parent_id = ? AND kind = 'episode'")
+                .bind(into)
+                .bind(season)
+                .execute(&mut *conn)
+                .await?;
+            continue;
+        };
+        for (episode, copy) in children(conn, "episode", same, season).await? {
+            match copy {
+                Some(copy) => merge_into(conn, copy, episode).await?,
+                None => {
+                    sqlx::query(
+                        "UPDATE items SET key = replace(key, ?, ?), parent_id = ?, grandparent_id = ? WHERE id = ?",
+                    )
+                    .bind(format!("episode:{season}:"))
+                    .bind(format!("episode:{same}:"))
+                    .bind(same)
+                    .bind(into)
+                    .bind(episode)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+            }
+        }
+        merge_into(conn, same, season).await?;
+    }
+    Ok(())
+}
+
+/// The seasons of show `from`, or the episodes of season `from` (`kind`),
+/// each with the same one of `into`, if it has it.
+async fn children(
+    conn: &mut SqliteConnection,
+    kind: &str,
+    into: i64,
+    from: i64,
+) -> sqlx::Result<Vec<(i64, Option<i64>)>> {
+    sqlx::query_as(
+        "SELECT c.id, s.id FROM items c
+         LEFT JOIN items s ON s.library_id = c.library_id AND s.key = replace(c.key, ?3, ?4)
+         WHERE c.parent_id = ?1 AND c.kind = ?2",
+    )
+    .bind(from)
+    .bind(kind)
+    .bind(format!("{kind}:{from}:"))
+    .bind(format!("{kind}:{into}:"))
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Whether movie or show `from` goes into `into`: still matched to the same title
 /// (a match may have changed since the list was read), and not kept apart
 /// from it, by its own key or one merged into it.
 async fn mergeable(conn: &mut SqliteConnection, library_id: i64, into: i64, from: i64) -> sqlx::Result<bool> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM items a JOIN items b ON a.tmdb_id = b.tmdb_id WHERE a.id = ?2 AND b.id = ?3)
-            AND NOT EXISTS (SELECT 1 FROM movies_apart p WHERE p.library_id = ?1 AND (
+        "SELECT EXISTS (SELECT 1 FROM items a JOIN items b
+                ON COALESCE(a.tmdb_id = b.tmdb_id, a.tvdb_id = b.tvdb_id, a.tvmaze_id = b.tvmaze_id)
+                WHERE a.id = ?2 AND b.id = ?3)
+            AND NOT EXISTS (SELECT 1 FROM titles_apart p WHERE p.library_id = ?1 AND (
                 (p.item_id = ?2 AND p.key IN (SELECT key FROM items WHERE id = ?3
                                               UNION ALL SELECT key FROM item_aliases WHERE item_id = ?3))
                 OR (p.item_id = ?3 AND p.key IN (SELECT key FROM items WHERE id = ?2
@@ -130,8 +219,10 @@ async fn merge_into(conn: &mut SqliteConnection, into: i64, from: i64) -> sqlx::
          ON CONFLICT(library_id, key) DO UPDATE SET item_id = excluded.item_id",
         "UPDATE item_aliases SET item_id = ?1 WHERE item_id = ?2",
         "UPDATE media_files SET item_id = ?1 WHERE item_id = ?2",
+        // (That of a show or a season is found only in its own folder.)
         "INSERT OR IGNORE INTO item_nfo (item_id, path, size, mtime, ids, fields, locked)
-         SELECT ?1, path, size, mtime, ids, fields, locked FROM item_nfo WHERE item_id = ?2",
+         SELECT ?1, path, size, mtime, ids, fields, locked FROM item_nfo
+         WHERE item_id = ?2 AND EXISTS (SELECT 1 FROM items WHERE id = ?2 AND kind IN ('movie', 'episode'))",
     ];
     for sql in statements {
         sqlx::query(sql).bind(into).bind(from).execute(&mut *conn).await?;
@@ -204,10 +295,10 @@ pub(super) async fn carry(conn: &mut SqliteConnection, into: i64, from: i64) -> 
     let statements = [
         // What was kept apart from it is from `into` too, and what was kept
         // apart from others stays apart as `into`.
-        "INSERT OR IGNORE INTO movies_apart (library_id, key, item_id) SELECT library_id, key, ?1 FROM movies_apart
+        "INSERT OR IGNORE INTO titles_apart (library_id, key, item_id) SELECT library_id, key, ?1 FROM titles_apart
          WHERE item_id = ?2",
-        "INSERT OR IGNORE INTO movies_apart (library_id, key, item_id)
-         SELECT p.library_id, i.key, p.item_id FROM movies_apart p JOIN items f ON f.id = ?2 JOIN items i ON i.id = ?1
+        "INSERT OR IGNORE INTO titles_apart (library_id, key, item_id)
+         SELECT p.library_id, i.key, p.item_id FROM titles_apart p JOIN items f ON f.id = ?2 JOIN items i ON i.id = ?1
          WHERE p.library_id = f.library_id AND p.key = f.key AND p.item_id != ?1",
         // Bonus material.
         "UPDATE items SET parent_id = ?1 WHERE parent_id = ?2",
@@ -336,7 +427,7 @@ pub async fn split(db: &Db, lib: &LibraryRow, movie: i64) -> sqlx::Result<Vec<i6
         .await?;
     let Some(key) = key else { return Ok(Vec::new()) };
     sqlx::query(
-        "DELETE FROM movies_apart WHERE library_id = ?1 AND (item_id = ?2 OR key = ?3
+        "DELETE FROM titles_apart WHERE library_id = ?1 AND (item_id = ?2 OR key = ?3
             OR key IN (SELECT key FROM item_aliases WHERE item_id = ?2))",
     )
     .bind(lib.id)
@@ -393,7 +484,7 @@ pub async fn split(db: &Db, lib: &LibraryRow, movie: i64) -> sqlx::Result<Vec<i6
         let path = Path::new(&path);
         let id = movie_for_file(&mut tx, lib.id, path, &root, duration, false).await?;
         sqlx::query("UPDATE media_files SET item_id = ? WHERE id = ?").bind(id).bind(file).execute(&mut *tx).await?;
-        sqlx::query("INSERT OR IGNORE INTO movies_apart (library_id, key, item_id) VALUES (?, ?, ?)")
+        sqlx::query("INSERT OR IGNORE INTO titles_apart (library_id, key, item_id) VALUES (?, ?, ?)")
             .bind(lib.id)
             .bind(movie_key(path, &root))
             .bind(movie)
@@ -403,6 +494,114 @@ pub async fn split(db: &Db, lib: &LibraryRow, movie: i64) -> sqlx::Result<Vec<i6
             keep_limits(&mut tx, [Some(id), None, None], [Some(movie), None, None], last).await?;
             made.push(id);
         }
+    }
+    tx.commit().await?;
+    Ok(made)
+}
+
+/// As [`split`], for a show: the files in folders whose name made a show
+/// merged into it go back to that show, each with its season and episode. An
+/// episode none of whose files stays takes what was done with it along.
+pub async fn split_show(db: &Db, lib: &LibraryRow, show: i64) -> sqlx::Result<Vec<i64>> {
+    let roots = lib.paths();
+    let mut tx = db.write.begin().await?;
+    let key: Option<String> = sqlx::query_scalar("SELECT key FROM items WHERE id = ? AND kind = 'show'")
+        .bind(show)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(key) = key else { return Ok(Vec::new()) };
+    let aliases: Vec<String> =
+        sqlx::query_scalar("SELECT key FROM item_aliases WHERE item_id = ?").bind(show).fetch_all(&mut *tx).await?;
+    sqlx::query(
+        "DELETE FROM titles_apart WHERE library_id = ?1 AND (item_id = ?2 OR key = ?3
+            OR key IN (SELECT key FROM item_aliases WHERE item_id = ?2))",
+    )
+    .bind(lib.id)
+    .bind(show)
+    .bind(&key)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM item_aliases WHERE item_id = ?").bind(show).execute(&mut *tx).await?;
+    let files: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT f.id, f.path, e.id FROM media_files f JOIN items e ON e.id = f.item_id
+         WHERE e.grandparent_id = ? AND e.kind = 'episode' ORDER BY f.id",
+    )
+    .bind(show)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut leaving: Vec<(i64, std::path::PathBuf, &Path, i64, String)> = Vec::new();
+    let mut stays = false;
+    for (file, path, episode) in files {
+        let path = std::path::PathBuf::from(path);
+        let root = roots.iter().filter(|r| path.starts_with(r)).max_by_key(|r| r.as_os_str().len());
+        let merged = root.and_then(|root| {
+            let name = show_key(&path, root);
+            let made = name != name_key_of(&key) && aliases.iter().any(|alias| name_key_of(alias) == name);
+            made.then_some((root.as_path(), name))
+        });
+        match merged {
+            Some((root, name)) => leaving.push((file, path, root, episode, name)),
+            None => stays = true,
+        }
+    }
+    // As for a movie, a show none of whose own files is left keeps those of
+    // the first of the others.
+    let first = leaving.first().filter(|_| !stays).map(|(.., name)| name.clone());
+    // Folders told apart by their ids alone leave in the next scan, to shows
+    // of the same keys.
+    for alias in aliases.iter().filter(|alias| first.as_deref() != Some(name_key_of(alias))) {
+        sqlx::query("INSERT INTO titles_apart (library_id, key, item_id) VALUES (?, ?, ?)")
+            .bind(lib.id)
+            .bind(alias)
+            .bind(show)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if let Some(first) = first {
+        leaving.retain(|(.., name)| *name != first);
+        sqlx::query("INSERT INTO item_aliases (library_id, key, item_id) VALUES (?, ?, ?)")
+            .bind(lib.id)
+            .bind(first)
+            .bind(show)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let last = last_item(&mut tx).await?;
+    let mut made = Vec::new();
+    for (file, path, root, episode, name) in leaving {
+        let Some(was) = place(&mut tx, episode).await? else { continue };
+        let now = episode_apart(&mut tx, lib.id, &path, root, name.clone(), episode).await?;
+        sqlx::query("UPDATE media_files SET item_id = ? WHERE id = ?")
+            .bind(now[0])
+            .bind(file)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT OR IGNORE INTO titles_apart (library_id, key, item_id) VALUES (?, ?, ?)")
+            .bind(lib.id)
+            .bind(name)
+            .bind(show)
+            .execute(&mut *tx)
+            .await?;
+        keep_limits(&mut tx, now, was, last).await?;
+        // What is left empty goes into what was made of it: the episode,
+        // then its season.
+        for (from, into) in was.into_iter().zip(now).take(2) {
+            let (Some(from), Some(into)) = (from, into) else { continue };
+            let left: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM media_files WHERE item_id = ?1)
+                     OR EXISTS (SELECT 1 FROM items WHERE parent_id = ?1)",
+            )
+            .bind(from)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !left {
+                carry(&mut tx, into, from).await?;
+            }
+        }
+        made.extend(now[2].filter(|id| !made.contains(id)));
+    }
+    if !made.is_empty() {
+        update_counts(&mut tx, lib.id).await?;
     }
     tx.commit().await?;
     Ok(made)

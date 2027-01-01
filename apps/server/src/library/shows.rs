@@ -27,6 +27,9 @@
 //! A folder that leaves its show takes what was watched of its episodes
 //! along, as files renamed do (the scanner's `relink`).
 //!
+//! The folders of a show that went into another, matched to the same title
+//! ([`super::merge`]), stay in that one whatever their names and ids.
+//!
 //! A show's folders are placed together. A scan of the part of a library
 //! that changed takes those of the rest to be as they were: when a folder
 //! would go into or out of a show that has folders there, comes with its
@@ -59,10 +62,16 @@ pub(super) fn name_key(title: &str, year: Option<i32>, tmdb_id: Option<i64>) -> 
     }
 }
 
+/// The key of the show the name of an episode's file, or of its folder, makes.
+pub(super) fn show_key(path: &Path, root: &Path) -> String {
+    let name = parse_episode(path, root);
+    name_key(&name.show, name.show_year, name.show_tmdb_id)
+}
+
 /// Of a show's key, the key its folders' name makes: the key itself, or
 /// what comes before the id that tells it apart. Titles in keys hold no
 /// colons ([`normalize_key`]).
-fn name_key_of(key: &str) -> &str {
+pub(super) fn name_key_of(key: &str) -> &str {
     match key.match_indices(':').nth(2) {
         Some((at, _)) => &key[..at],
         None => key,
@@ -122,6 +131,9 @@ pub(super) struct Folder {
     pub key: String,
     /// The show most of its episodes are in, when any are known.
     pub current: Option<i64>,
+    /// It stays in that one whatever its ids: another show, such as the one
+    /// its name makes, went into it ([`super::merge`]).
+    pub settled: bool,
 }
 
 /// A show of the library as the database has it.
@@ -233,6 +245,41 @@ fn join_hinted(folders: &mut [Folder], shows: &[KnownShow], hinted: &HashMap<Pat
             }
         }
     }
+}
+
+/// Folders whose show went into another ([`super::merge`]) take the key of
+/// that one's name: those in it, and new ones with a name that made a show
+/// merged into it. `aliases` are the keys of the shows merged, each with the
+/// show it went into.
+fn follow_merged(folders: &mut [Folder], shows: &[KnownShow], aliases: &[(String, i64)]) {
+    let names: HashSet<(i64, &str)> = aliases.iter().map(|(key, show)| (*show, name_key_of(key))).collect();
+    let keys: HashMap<&str, i64> = aliases.iter().map(|(key, show)| (key.as_str(), *show)).collect();
+    let by_id: HashMap<i64, &KnownShow> = shows.iter().map(|s| (s.id, s)).collect();
+    for folder in folders {
+        let show = match folder.current {
+            Some(show) => Some(show).filter(|show| names.contains(&(*show, folder.key.as_str()))),
+            None => keys.get(folder.key.as_str()).copied(),
+        };
+        if let Some(show) = show.and_then(|id| by_id.get(&id)) {
+            folder.key = name_key_of(&show.key).to_owned();
+            folder.settled = folder.current.is_some();
+        }
+    }
+}
+
+/// The key of the show that the show of `key` went into ([`super::merge`]).
+pub(super) async fn merged_key(
+    conn: &mut SqliteConnection,
+    library_id: i64,
+    key: &str,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT i.key FROM item_aliases a JOIN items i ON i.id = a.item_id WHERE a.library_id = ? AND a.key = ?",
+    )
+    .bind(library_id)
+    .bind(key)
+    .fetch_optional(&mut *conn)
+    .await
 }
 
 /// Each of `ids`, told apart by whose it is.
@@ -370,8 +417,9 @@ pub(super) fn place(
         for folder in folders {
             let ids = folder_ids(nfo_ids(&folder.path), &folder.path);
             let stays = stays_in(&folder).filter(|s| {
-                held || (fits(&ids_of, &s.key, &ids)
-                    && (named_by(&s.key, &ids) || !group.iter().any(|t| named_by(&t.key, &ids))))
+                held || folder.settled
+                    || (fits(&ids_of, &s.key, &ids)
+                        && (named_by(&s.key, &ids) || !group.iter().any(|t| named_by(&t.key, &ids))))
             });
             match stays {
                 Some(show) => {
@@ -533,6 +581,13 @@ pub(super) async fn plan(
             .map(|name| name_key(&name.show, name.show_year, None))
             .collect()
     };
+    let aliases: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT a.key, a.item_id FROM item_aliases a JOIN items i ON i.id = a.item_id
+         WHERE a.library_id = ? AND i.kind = 'show'",
+    )
+    .bind(scan.library_id)
+    .fetch_all(&db.read)
+    .await?;
     let by_hand: HashMap<i64, &KnownShow> = shows.iter().filter(|s| s.rematched).map(|s| (s.id, s)).collect();
     let mut folders: Vec<Folder> = found
         .into_iter()
@@ -541,14 +596,14 @@ pub(super) async fn plan(
             // The show with the most of them, the oldest of those.
             let current = counts.iter().max_by_key(|&(id, n)| (*n, Reverse(*id))).map(|(id, _)| *id);
             // In a show matched by hand, a folder stays, whatever its files say.
-            let key = match (current.and_then(|id| by_hand.get(&id)), hints.get(&path)) {
+            let (key, settled) = match (current.and_then(|id| by_hand.get(&id)), hints.get(&path)) {
                 (Some(show), Some(_)) => {
                     hints.remove(&path);
-                    name_key_of(&show.key).to_owned()
+                    (name_key_of(&show.key).to_owned(), aliases.iter().any(|(_, into)| *into == show.id))
                 }
-                (_, hint) => hinted_key(&name, hint, &shared),
+                (_, hint) => (hinted_key(&name, hint, &shared), false),
             };
-            Folder { key, path, current }
+            Folder { key, path, current, settled }
         })
         .collect();
     let hinted: HashMap<PathBuf, ItemIds> = hints
@@ -557,6 +612,7 @@ pub(super) async fn plan(
         .filter(|(_, ids)| *ids != ItemIds::default())
         .collect();
     join_hinted(&mut folders, &shows, &hinted);
+    follow_merged(&mut folders, &shows, &aliases);
     // Of a scan of part of the library, the shows it touches (by their files,
     // or by their folders' names) that have show folders in the rest too.
     let spread: HashSet<i64> = match &scan.outside {
@@ -744,7 +800,7 @@ mod tests {
     const KEY: &str = "show:lantern bay:0";
 
     fn folder(path: &str, current: Option<i64>) -> Folder {
-        Folder { path: PathBuf::from(path), key: KEY.to_owned(), current }
+        Folder { path: PathBuf::from(path), key: KEY.to_owned(), current, settled: false }
     }
 
     fn show(id: i64, key: &str, path: &str) -> KnownShow {
@@ -778,6 +834,18 @@ mod tests {
     }
 
     #[test]
+    fn the_first_source_both_have_an_id_of_says_whether_they_match() {
+        let ids = |tmdb_id, tvdb_id, tvmaze_id| ItemIds { tmdb_id, tvdb_id, tvmaze_id, imdb_id: None };
+        let same = |a: &ItemIds, b: &ItemIds| a.same_match(b) && b.same_match(a);
+        assert!(same(&ids(Some(1), Some(2), None), &ids(Some(1), Some(3), None)), "TMDB before TheTVDB");
+        assert!(!same(&ids(Some(1), Some(2), None), &ids(Some(4), Some(2), None)));
+        assert!(same(&ids(Some(1), Some(2), None), &ids(None, Some(2), Some(5))));
+        assert!(same(&ids(None, Some(2), Some(5)), &ids(Some(1), None, Some(5))));
+        assert!(!same(&ids(Some(1), None, None), &ids(None, Some(1), Some(1))), "ids of different sources");
+        assert!(!same(&ItemIds::default(), &ItemIds::default()));
+    }
+
+    #[test]
     fn folders_of_one_name_are_one_show_unless_their_ids_differ() {
         let folders = vec![
             folder("/b/Lantern Bay", None),
@@ -802,6 +870,7 @@ mod tests {
             path: PathBuf::from(path),
             key: name_key(title, None, None),
             current,
+            settled: false,
         };
         let joined = |shows: &[KnownShow], hinted: &[(&str, ItemIds)], current| {
             let mut folders = vec![
@@ -842,7 +911,7 @@ mod tests {
             let mut folders: Vec<Folder> = ["Part One", "Part Two", "Part Three"]
                 .map(|name| {
                     let path = PathBuf::from(format!("/a/{name}"));
-                    Folder { path, key: name_key(name, None, None), current: Some(7) }
+                    Folder { path, key: name_key(name, None, None), current: Some(7), settled: false }
                 })
                 .into();
             let hinted = ["/a/Part Two", "/a/Part Three"].map(|path| (PathBuf::from(path), tvdb(1)));
