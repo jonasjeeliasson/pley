@@ -9,10 +9,17 @@ describes how they are made.
 
 ## [Unreleased]
 
+### Added
+
+- The log says when a Plex or Jellyfin tool is refused: what it asked for, its
+  address and its token's name.
+
 ### Fixed
 
 - A show whose folders have different names, such as `Show (2022)` and `Show`,
   is listed once when both are matched to the same title.
+- Tools that read a Jellyfin server's libraries, such as Reviewarr, find
+  Pley's with a token that may see everyone's activity.
 
 ## [0.2.2] - 2027-01-01
 
