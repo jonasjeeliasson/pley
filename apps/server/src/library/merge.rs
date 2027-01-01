@@ -24,13 +24,15 @@
 //! and episodes only one has go to the other, and an episode both have is one
 //! with a version from each. [`split_show`] undoes it.
 
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use sqlx::SqliteConnection;
 
-use super::LibraryRow;
+use super::parse::show_dir;
 use super::scanner::{ItemIds, episode_apart, movie_for_file, movie_key, update_counts};
-use super::shows::{name_key_of, show_key};
+use super::shows::{merged_from, name_key_of, remember_ids, show_key};
+use super::{FolderKind, LibraryRow, mixed};
 use crate::db::Db;
 use crate::util::now;
 
@@ -82,6 +84,7 @@ pub async fn same_titles(db: &Db, library_id: i64) -> sqlx::Result<Vec<(i64, i64
         match into {
             Some(into) => {
                 if kind == "show" {
+                    remember_ids(&mut tx, into, id).await?;
                     merge_seasons(&mut tx, into, id).await?;
                 }
                 merge_into(&mut tx, into, id).await?;
@@ -447,10 +450,10 @@ pub async fn split(db: &Db, lib: &LibraryRow, movie: i64) -> sqlx::Result<Vec<i6
         .await?;
     let rooted =
         |path: &Path| roots.iter().filter(|r| path.starts_with(r)).max_by_key(|r| r.as_os_str().len()).cloned();
-    let mut leaving: Vec<(i64, String, std::path::PathBuf)> = Vec::new();
+    let mut leaving: Vec<(i64, String, PathBuf)> = Vec::new();
     let mut stays = false;
     for (id, path) in files {
-        let path = std::path::PathBuf::from(path);
+        let path = PathBuf::from(path);
         let Some(root) = rooted(&path) else {
             stays = true;
             continue;
@@ -500,10 +503,12 @@ pub async fn split(db: &Db, lib: &LibraryRow, movie: i64) -> sqlx::Result<Vec<i6
 }
 
 /// As [`split`], for a show: the files in folders whose name made a show
-/// merged into it go back to that show, each with its season and episode. An
-/// episode none of whose files stays takes what was done with it along.
-pub async fn split_show(db: &Db, lib: &LibraryRow, show: i64) -> sqlx::Result<Vec<i64>> {
-    let roots = lib.paths();
+/// merged into it ([`merged_from`]) go back to that show, each with its
+/// season and episode. An episode none of whose files stays takes what was
+/// done with it along. Those of folders whose names alone don't say which
+/// they made leave in the next scan. `read_nfo`: whether scans read NFO files.
+pub async fn split_show(db: &Db, lib: &LibraryRow, show: i64, read_nfo: bool) -> anyhow::Result<Vec<i64>> {
+    let roots = naming_roots(db, lib, show, read_nfo).await?;
     let mut tx = db.write.begin().await?;
     let key: Option<String> = sqlx::query_scalar("SELECT key FROM items WHERE id = ? AND kind = 'show'")
         .bind(show)
@@ -521,7 +526,19 @@ pub async fn split_show(db: &Db, lib: &LibraryRow, show: i64) -> sqlx::Result<Ve
     .bind(&key)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM item_aliases WHERE item_id = ?").bind(show).execute(&mut *tx).await?;
+    // A key that makes another show now isn't this one's to give files to.
+    let taken: HashSet<String> = sqlx::query_scalar(
+        "SELECT key FROM items WHERE library_id = ? AND key IN (SELECT key FROM item_aliases WHERE item_id = ?)",
+    )
+    .bind(lib.id)
+    .bind(show)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+    for sql in ["DELETE FROM item_aliases WHERE item_id = ?", "DELETE FROM merged_ids WHERE item_id = ?"] {
+        sqlx::query(sql).bind(show).execute(&mut *tx).await?;
+    }
     let files: Vec<(i64, String, i64)> = sqlx::query_as(
         "SELECT f.id, f.path, e.id FROM media_files f JOIN items e ON e.id = f.item_id
          WHERE e.grandparent_id = ? AND e.kind = 'episode' ORDER BY f.id",
@@ -529,27 +546,32 @@ pub async fn split_show(db: &Db, lib: &LibraryRow, show: i64) -> sqlx::Result<Ve
     .bind(show)
     .fetch_all(&mut *tx)
     .await?;
-    let mut leaving: Vec<(i64, std::path::PathBuf, &Path, i64, String)> = Vec::new();
+    let mut leaving: Vec<(i64, PathBuf, &Path, i64, String)> = Vec::new();
+    // A name that leaves in the next scan.
+    let mut later: Option<String> = None;
     let mut stays = false;
     for (file, path, episode) in files {
-        let path = std::path::PathBuf::from(path);
-        let root = roots.iter().filter(|r| path.starts_with(r)).max_by_key(|r| r.as_os_str().len());
-        let merged = root.and_then(|root| {
-            let name = show_key(&path, root);
-            let made = name != name_key_of(&key) && aliases.iter().any(|alias| name_key_of(alias) == name);
-            made.then_some((root.as_path(), name))
-        });
-        match merged {
-            Some((root, name)) => leaving.push((file, path, root, episode, name)),
-            None => stays = true,
+        let path = PathBuf::from(path);
+        let Some(root) = roots.get(&path) else {
+            stays = true;
+            continue;
+        };
+        let name = show_key(&path, root);
+        let merged = merged_from(&name, show_dir(&path, root).as_deref(), &key, &aliases);
+        match merged.filter(|alias| !taken.contains(*alias)) {
+            Some(alias) => leaving.push((file, path, root, episode, alias.clone())),
+            None if name == name_key_of(&key) => stays = true,
+            None => later = later.or(Some(name)),
         }
     }
     // As for a movie, a show none of whose own files is left keeps those of
     // the first of the others.
-    let first = leaving.first().filter(|_| !stays).map(|(.., name)| name.clone());
-    // Folders told apart by their ids alone leave in the next scan, to shows
-    // of the same keys.
-    for alias in aliases.iter().filter(|alias| first.as_deref() != Some(name_key_of(alias))) {
+    let first = match leaving.first() {
+        _ if stays => None,
+        Some((.., name)) => Some(name.clone()),
+        None => later.and_then(|name| aliases.iter().find(|alias| name_key_of(alias) == name).cloned()),
+    };
+    for alias in aliases.iter().filter(|alias| first.as_ref() != Some(alias)) {
         sqlx::query("INSERT INTO titles_apart (library_id, key, item_id) VALUES (?, ?, ?)")
             .bind(lib.id)
             .bind(alias)
@@ -605,6 +627,42 @@ pub async fn split_show(db: &Db, lib: &LibraryRow, show: i64) -> sqlx::Result<Ve
     }
     tx.commit().await?;
     Ok(made)
+}
+
+/// The folder that a scan reads the names of each of show `show`'s files
+/// from, by file: the library's own, or in a mixed one the folder that the
+/// show's is in.
+async fn naming_roots(
+    db: &Db,
+    lib: &LibraryRow,
+    show: i64,
+    read_nfo: bool,
+) -> anyhow::Result<HashMap<PathBuf, PathBuf>> {
+    let files: Vec<String> = sqlx::query_scalar(
+        "SELECT f.path FROM media_files f JOIN items e ON e.id = f.item_id
+         WHERE e.grandparent_id = ? AND e.kind = 'episode'",
+    )
+    .bind(show)
+    .fetch_all(&db.read)
+    .await?;
+    let roots = lib.paths();
+    let mixed = lib.mixed_folders().unwrap_or_default();
+    let auto: Vec<PathBuf> =
+        mixed.into_iter().filter_map(|(root, kind)| (kind == FolderKind::Auto).then_some(root)).collect();
+    crate::util::blocking(move || {
+        let files: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
+        let shows: HashMap<&PathBuf, HashSet<PathBuf>> =
+            auto.iter().map(|root| (root, mixed::shows_above(&files, root, read_nfo))).collect();
+        let mut out = HashMap::new();
+        for file in &files {
+            let root = roots.iter().filter(|r| file.starts_with(r)).max_by_key(|r| r.as_os_str().len());
+            let Some(root) = root else { continue };
+            let naming = shows.get(root).and_then(|shows| mixed::episode_root(file, root, shows)).unwrap_or(root);
+            out.insert(file.clone(), naming.to_path_buf());
+        }
+        Ok(out)
+    })
+    .await
 }
 
 #[cfg(test)]

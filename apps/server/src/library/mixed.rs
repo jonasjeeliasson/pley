@@ -2,7 +2,7 @@
 //! with previous scans. An unchanged video can gain or lose a tvshow.nfo or a
 //! .plexmatch file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::parse::{episode_prefix, film_like_season, season_from_dir, show_dir, title_and_year};
@@ -54,6 +54,29 @@ pub(super) fn show_folders<'a>(nfo_files: impl Iterator<Item = &'a PathBuf>) -> 
         .filter_map(|p| p.parent())
         .map(Path::to_path_buf)
         .collect()
+}
+
+/// As the scan finds `shows` for [`classify`], for `files` under `root`
+/// alone: those of the folders they are in that hold such a file.
+pub(super) fn shows_above(files: &[PathBuf], root: &Path, read_nfo: bool) -> HashSet<PathBuf> {
+    let above = |file: &PathBuf| -> Vec<PathBuf> {
+        file.ancestors().skip(1).take_while(|dir| *dir != root).map(Path::to_path_buf).collect()
+    };
+    let dirs: BTreeSet<PathBuf> = files.iter().filter(|file| file.starts_with(root)).flat_map(above).collect();
+    let mut shows = HashSet::new();
+    let mut hinted: HashSet<PathBuf> = HashSet::new();
+    // Folders come before those in them.
+    for dir in dirs {
+        let season = dir.file_name().and_then(|name| name.to_str()).is_some_and(|n| season_from_dir(n).is_some());
+        if !season && dir.join(".plexmatch").is_file() && !dir.ancestors().any(|above| hinted.contains(above)) {
+            hinted.insert(dir.clone());
+        }
+        if read_nfo && dir.join("tvshow.nfo").is_file() {
+            shows.insert(dir);
+        }
+    }
+    shows.extend(hinted);
+    shows
 }
 
 /// `shows` are the folders that a `tvshow.nfo` or a `.plexmatch` file says

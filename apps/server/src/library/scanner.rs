@@ -1219,7 +1219,11 @@ impl Scanner {
         // writes, so that the bonus material of a folder that leaves finds
         // its new show.
         let left: Vec<i64> = placement.leaving.iter().map(|(_, show)| *show).collect();
-        if !left.is_empty() || !placement.paths.is_empty() || !placement.keys_changed.is_empty() {
+        if !left.is_empty()
+            || !placement.paths.is_empty()
+            || !placement.keys_changed.is_empty()
+            || !placement.let_go.is_empty()
+        {
             if !left.is_empty() {
                 tracing::info!("library {library_id}: {} show folders go to another show", left.len());
             }
@@ -1570,6 +1574,7 @@ impl Scanner {
             return Ok(());
         }
         let mut tx = self.db.write.begin().await?;
+        writer.there.clear();
         for (file, outcome) in batch.drain(..) {
             let path = path_str(&file.path);
             let known = existing.get(path.as_str());
@@ -1703,6 +1708,9 @@ struct Writer<'a> {
     library_id: i64,
     sidecars: &'a Sidecars,
     containers: HashMap<String, i64>,
+    /// Those of them seen to be there since this batch began: a show may be
+    /// merged into another between batches ([`super::merge`]).
+    there: HashSet<i64>,
     /// A scan of every file again, changed or not.
     force: bool,
     /// New files that are vanished ones renamed or moved, by their paths,
@@ -1780,6 +1788,7 @@ impl<'a> Writer<'a> {
             library_id: lib.id,
             sidecars,
             containers: HashMap::new(),
+            there: HashSet::new(),
             force,
             moved,
             relinked: HashSet::new(),
@@ -1873,13 +1882,63 @@ impl<'a> Writer<'a> {
     }
 
     async fn container(&mut self, conn: &mut SqliteConnection, item: NewItem) -> anyhow::Result<i64> {
-        if let Some(id) = self.containers.get(&item.key) {
-            return Ok(*id);
+        if let Some(id) = self.cached(conn, &item.key).await? {
+            return Ok(id);
         }
         let key = item.key.clone();
         let id = upsert_item(conn, self.library_id, &item).await?;
-        self.containers.insert(key, id);
+        self.cache(key, id);
         Ok(id)
+    }
+
+    fn cache(&mut self, key: String, id: i64) {
+        self.containers.insert(key, id);
+        self.there.insert(id);
+    }
+
+    /// The container of `key` this scan wrote or found before, if it is
+    /// still there.
+    async fn cached(&mut self, conn: &mut SqliteConnection, key: &str) -> sqlx::Result<Option<i64>> {
+        let Some(&id) = self.containers.get(key) else { return Ok(None) };
+        if !self.there.contains(&id) {
+            let there: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM items WHERE id = ?)").bind(id).fetch_one(conn).await?;
+            if !there {
+                self.containers.remove(key);
+                return Ok(None);
+            }
+            self.there.insert(id);
+        }
+        Ok(Some(id))
+    }
+
+    /// The show of `key`, where a folder's files go ([`super::shows`]), if
+    /// there is one: also the one it was merged into since the scan placed
+    /// its folders.
+    async fn show_of(&mut self, conn: &mut SqliteConnection, key: &str) -> sqlx::Result<Option<i64>> {
+        if let Some(id) = self.cached(conn, key).await? {
+            return Ok(Some(id));
+        }
+        let own: Option<i64> = sqlx::query_scalar("SELECT id FROM items WHERE library_id = ? AND key = ?")
+            .bind(self.library_id)
+            .bind(key)
+            .fetch_optional(&mut *conn)
+            .await?;
+        if own.is_some() {
+            return Ok(own);
+        }
+        let into: Option<i64> = sqlx::query_scalar(
+            "SELECT i.id FROM item_aliases a JOIN items i ON i.id = a.item_id
+             WHERE a.library_id = ? AND a.key = ? AND i.kind = 'show'",
+        )
+        .bind(self.library_id)
+        .bind(key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(id) = into {
+            self.cache(key.to_owned(), id);
+        }
+        Ok(into)
     }
 
     /// Bonus material, as an item under its movie or show.
@@ -1913,7 +1972,7 @@ impl<'a> Writer<'a> {
     /// ([`super::shows`]), else the show of that folder (or of that season
     /// folder).
     async fn extra_owner(
-        &self,
+        &mut self,
         conn: &mut SqliteConnection,
         file: &FoundFile,
         extra: &Extra,
@@ -1922,17 +1981,9 @@ impl<'a> Writer<'a> {
             && let Some(key) = show_dir(&file.path, file.naming_root())
                 .filter(|folder| extra.owner_dir.starts_with(folder))
                 .and_then(|folder| self.shows.get(&folder))
+                .cloned()
         {
-            let show = match self.containers.get(key) {
-                Some(id) => Some(*id),
-                None => {
-                    sqlx::query_scalar("SELECT id FROM items WHERE library_id = ? AND key = ?")
-                        .bind(self.library_id)
-                        .bind(key)
-                        .fetch_optional(&mut *conn)
-                        .await?
-                }
-            };
+            let show = self.show_of(conn, &key).await?;
             if show.is_some() {
                 return Ok(show);
             }
@@ -1999,8 +2050,12 @@ impl<'a> Writer<'a> {
         let name = parse_hinted_episode(&file.path, file.naming_root(), file.hint.as_deref());
         // The show its folder goes into (see `super::shows`), else the one
         // its name makes.
-        let show_key = match name.show_dir.as_ref().and_then(|dir| self.shows.get(dir)) {
-            Some(key) => key.clone(),
+        let show_key = match name.show_dir.as_ref().and_then(|dir| self.shows.get(dir)).cloned() {
+            Some(key) => {
+                // (Cached now when it is the show it was merged into.)
+                self.show_of(conn, &key).await?;
+                key
+            }
             None => {
                 let key = super::shows::name_key(&name.show, name.show_year, name.show_tmdb_id);
                 super::shows::merged_key(conn, self.library_id, &key).await?.unwrap_or(key)

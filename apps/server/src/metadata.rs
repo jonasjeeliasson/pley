@@ -835,7 +835,7 @@ impl MetadataAgent {
 
     /// As [`Self::refresh_item`], without merging. Whether it refreshed a
     /// movie or show.
-    async fn refresh_unmerged(&self, item_id: i64) -> anyhow::Result<bool> {
+    pub async fn refresh_unmerged(&self, item_id: i64) -> anyhow::Result<bool> {
         let row: Option<(String, Option<i64>, Option<i64>)> =
             sqlx::query_as("SELECT kind, parent_id, grandparent_id FROM items WHERE id = ?")
                 .bind(item_id)
@@ -929,25 +929,29 @@ impl MetadataAgent {
         Ok(self.merge_titles(item_id).await)
     }
 
-    /// As [`Self::rematch`], leaving copies of the same title apart until the
-    /// library's next scan merges them: the Plex import's, which keeps the
-    /// ids it found until it has brought what was done with them.
-    pub async fn rematch_unmerged(&self, item_id: i64, tmdb_id: i64) -> anyhow::Result<()> {
-        // A title other copies were merged into: they go back to being
-        // titles of their own, found again by their names.
+    /// The copies merged into a movie or show go back to being titles of
+    /// their own, to be found again by their names: returns those.
+    pub async fn split_title(&self, item_id: i64) -> anyhow::Result<Vec<i64>> {
         let row: Option<(String, i64)> = sqlx::query_as("SELECT kind, library_id FROM items WHERE id = ?")
             .bind(item_id)
             .fetch_optional(&self.db.read)
             .await?;
-        let mut split = Vec::new();
         if let Some((kind @ ("movie" | "show"), library)) = row.as_ref().map(|(k, l)| (k.as_str(), *l))
             && let Some(lib) = crate::library::get_library(&self.db, library).await?
         {
-            split = match kind {
+            return Ok(match kind {
                 "movie" => crate::library::merge::split(&self.db, &lib, item_id).await?,
-                _ => crate::library::merge::split_show(&self.db, &lib, item_id).await?,
-            };
+                _ => crate::library::merge::split_show(&self.db, &lib, item_id, self.read_nfo()).await?,
+            });
         }
+        Ok(Vec::new())
+    }
+
+    /// As [`Self::rematch`], leaving copies of the same title apart until the
+    /// library's next scan merges them: the Plex import's, which keeps the
+    /// ids it found until it has brought what was done with them.
+    pub async fn rematch_unmerged(&self, item_id: i64, tmdb_id: i64) -> anyhow::Result<()> {
+        let split = self.split_title(item_id).await?;
         let mut tx = self.db.write.begin().await?;
         // The other ids were the old title's.
         let matched = sqlx::query(
