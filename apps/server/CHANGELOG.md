@@ -9,6 +9,8 @@ describes how they are made.
 
 ## [Unreleased]
 
+## [0.2.3] - 2027-01-02
+
 ### Added
 
 - Live TV plays HLS channels encrypted with AES-128.
@@ -1966,7 +1968,8 @@ On Intel graphics:
 - First release with a version of its own (builds before it carried 0.2.0,
   the version every app shared).
 
-[Unreleased]: https://github.com/pley-media-server/pley/compare/release-2027-01-01...HEAD
+[Unreleased]: https://github.com/pley-media-server/pley/compare/release-2027-01-02...HEAD
+[0.2.3]: https://github.com/pley-media-server/pley/releases/tag/release-2027-01-02
 [0.2.2]: https://github.com/pley-media-server/pley/releases/tag/release-2027-01-01
 [0.2.1]: https://github.com/pley-media-server/pley/releases/tag/release-2026-12-30
 [0.2.0]: https://github.com/pley-media-server/pley/releases/tag/release-2026-12-29
