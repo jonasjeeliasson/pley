@@ -86,6 +86,7 @@ pub async fn same_titles(db: &Db, library_id: i64) -> sqlx::Result<Vec<(i64, i64
                 if kind == "show" {
                     remember_ids(&mut tx, into, id).await?;
                     merge_seasons(&mut tx, into, id).await?;
+                    strictest_limits(&mut tx, into, id).await?;
                 }
                 merge_into(&mut tx, into, id).await?;
                 tracing::info!("merged {kind} {id} into {into}, matched to the same title");
@@ -416,6 +417,81 @@ pub(super) async fn keep_limits(conn: &mut SqliteConnection, made: Place, was: P
     Ok(())
 }
 
+/// Before show `from` goes into show `into`: what was said of `from` lets no
+/// one in who was kept from `into`. Its content rating set by hand goes when
+/// it is below the one `into` has, and is the show's when it is above that
+/// (none at all is above every age limit, but not one still to be fetched);
+/// its labels that only let people in go too.
+async fn strictest_limits(conn: &mut SqliteConnection, into: i64, from: i64) -> sqlx::Result<()> {
+    sqlx::query(
+        "DELETE FROM item_labels
+         WHERE item_id = ?2 AND label NOT IN (SELECT label FROM item_labels WHERE item_id = ?1)
+           AND EXISTS (SELECT 1 FROM user_label_rules r WHERE r.label = item_labels.label AND r.kind = 'show')
+           AND NOT EXISTS (SELECT 1 FROM user_label_rules r WHERE r.label = item_labels.label AND r.kind = 'hide')",
+    )
+    .bind(into)
+    .bind(from)
+    .execute(&mut *conn)
+    .await?;
+    let ages: Option<(Option<i64>, bool, Option<i64>)> = sqlx::query_as(
+        "SELECT i.rating_age, i.metadata_at IS NOT NULL, f.rating_age
+         FROM items i JOIN items f ON f.id = ?2 JOIN item_overrides o ON o.item_id = f.id AND o.field = 'content_rating'
+         WHERE i.id = ?1",
+    )
+    .bind(into)
+    .bind(from)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((has, fetched, edited)) = ages else { return Ok(()) };
+    let statements: &[&str] = match (has, edited) {
+        (Some(has), Some(edited)) if edited < has => &LOOSER,
+        (None, Some(_)) if fetched => &LOOSER,
+        (Some(has), edited) if edited.is_none_or(|edited| edited > has) => &STRICTER,
+        _ => &[],
+    };
+    for sql in statements {
+        sqlx::query(*sql).bind(into).bind(from).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
+/// The rating of `from` (`?2`) set by hand goes.
+const LOOSER: [&str; 1] = ["DELETE FROM item_overrides WHERE ?1 <> ?2 AND item_id = ?2 AND field = 'content_rating'"];
+
+/// It is the rating of `into` (`?1`), at once: another show may go into that
+/// one next. What `into` had is its default, unless that was an edit too.
+const STRICTER: [&str; 3] = [
+    "INSERT INTO item_defaults (item_id, field, value)
+     SELECT i.id, c.value, CASE c.value WHEN 'content_rating' THEN i.content_rating
+                                        WHEN 'content_rating_country' THEN i.content_rating_country
+                                        ELSE CAST(i.rating_age AS TEXT) END
+     FROM items i, json_each('[\"content_rating\", \"content_rating_country\", \"rating_age\"]') c
+     WHERE i.id = ?1 AND ?1 <> ?2
+       AND NOT EXISTS (SELECT 1 FROM item_overrides o WHERE o.item_id = i.id AND o.field = 'content_rating')
+     ON CONFLICT (item_id, field) DO UPDATE SET value = excluded.value",
+    "INSERT INTO item_overrides (item_id, field, value)
+     SELECT ?1, field, value FROM item_overrides WHERE item_id = ?2 AND field = 'content_rating'
+     ON CONFLICT (item_id, field) DO UPDATE SET value = excluded.value",
+    "UPDATE items SET content_rating = f.content_rating, content_rating_country = f.content_rating_country,
+                      rating_age = f.rating_age
+     FROM items f WHERE items.id = ?1 AND f.id = ?2",
+];
+
+/// Whether fixing the match of show `show` lets others go ([`split_show`]),
+/// some of whose files may leave it only in the next scan: it has shows that
+/// went into it, or that an earlier fix let go and no scan has made yet.
+pub async fn lets_shows_go(db: &Db, show: i64) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM items i WHERE i.id = ?1 AND i.kind = 'show'
+            AND (EXISTS (SELECT 1 FROM item_aliases a WHERE a.item_id = i.id)
+                 OR EXISTS (SELECT 1 FROM titles_apart p WHERE p.item_id = i.id
+                              AND NOT EXISTS (SELECT 1 FROM items o WHERE o.library_id = p.library_id AND o.key = p.key))))",
+    )
+    .bind(show)
+    .fetch_one(&db.read)
+    .await
+}
+
 /// Before a movie is matched by hand: what it was kept apart from is
 /// forgotten (the person says what it is), its files that its own key
 /// doesn't make go back to the movies their names make, kept apart from it
@@ -510,16 +586,21 @@ pub async fn split(db: &Db, lib: &LibraryRow, movie: i64) -> sqlx::Result<Vec<i6
 pub async fn split_show(db: &Db, lib: &LibraryRow, show: i64, read_nfo: bool) -> anyhow::Result<Vec<i64>> {
     let roots = naming_roots(db, lib, show, read_nfo).await?;
     let mut tx = db.write.begin().await?;
-    let key: Option<String> = sqlx::query_scalar("SELECT key FROM items WHERE id = ? AND kind = 'show'")
-        .bind(show)
-        .fetch_optional(&mut *tx)
-        .await?;
-    let Some(key) = key else { return Ok(Vec::new()) };
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT key, path FROM items WHERE id = ? AND kind = 'show'")
+            .bind(show)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((key, own_folder)) = row else { return Ok(Vec::new()) };
+    let own_folder = own_folder.map(PathBuf::from);
     let aliases: Vec<String> =
         sqlx::query_scalar("SELECT key FROM item_aliases WHERE item_id = ?").bind(show).fetch_all(&mut *tx).await?;
+    // (Not what an earlier fix let go that no scan has made a show yet: its
+    // folder is still to leave.)
     sqlx::query(
-        "DELETE FROM titles_apart WHERE library_id = ?1 AND (item_id = ?2 OR key = ?3
-            OR key IN (SELECT key FROM item_aliases WHERE item_id = ?2))",
+        "DELETE FROM titles_apart
+         WHERE library_id = ?1 AND (key = ?3 OR key IN (SELECT key FROM item_aliases WHERE item_id = ?2)
+            OR (item_id = ?2 AND key IN (SELECT key FROM items WHERE library_id = ?1)))",
     )
     .bind(lib.id)
     .bind(show)
@@ -557,10 +638,12 @@ pub async fn split_show(db: &Db, lib: &LibraryRow, show: i64, read_nfo: bool) ->
             continue;
         };
         let name = show_key(&path, root);
-        let merged = merged_from(&name, show_dir(&path, root).as_deref(), &key, &aliases);
+        let folder = show_dir(&path, root);
+        let merged = merged_from(&name, folder.as_deref(), &key, &aliases);
         match merged.filter(|alias| !taken.contains(*alias)) {
             Some(alias) => leaving.push((file, path, root, episode, alias.clone())),
-            None if name == name_key_of(&key) => stays = true,
+            // (A `.plexmatch` file may give the show's folder another name.)
+            None if name == name_key_of(&key) || (folder.is_some() && folder == own_folder) => stays = true,
             None => later = later.or(Some(name)),
         }
     }
@@ -590,7 +673,9 @@ pub async fn split_show(db: &Db, lib: &LibraryRow, show: i64, read_nfo: bool) ->
     }
     let last = last_item(&mut tx).await?;
     let mut made = Vec::new();
+    let mut left_folders: HashSet<PathBuf> = HashSet::new();
     for (file, path, root, episode, name) in leaving {
+        left_folders.extend(show_dir(&path, root));
         let Some(was) = place(&mut tx, episode).await? else { continue };
         let now = episode_apart(&mut tx, lib.id, &path, root, name.clone(), episode).await?;
         sqlx::query("UPDATE media_files SET item_id = ? WHERE id = ?")
@@ -623,6 +708,29 @@ pub async fn split_show(db: &Db, lib: &LibraryRow, show: i64, read_nfo: bool) ->
         made.extend(now[2].filter(|id| !made.contains(id)));
     }
     if !made.is_empty() {
+        // They have been in the library since their files were.
+        for below in ["i.id", "i.parent_id", "i.grandparent_id"] {
+            let sql = format!(
+                "UPDATE items SET added_at = MIN(items.added_at, f.added_at)
+                 FROM (SELECT {below} AS item, MIN(m.added_at) AS added_at
+                       FROM media_files m JOIN items i ON i.id = m.item_id
+                       WHERE i.library_id = ?1 AND i.kind = 'episode' AND i.grandparent_id > ?2 GROUP BY 1) f
+                 WHERE items.id = f.item AND items.id > ?2"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql)).bind(lib.id).bind(last).execute(&mut *tx).await?;
+        }
+        // A season that stays isn't read from a folder that left: the next
+        // scan finds it another.
+        let seasons: Vec<(i64, String)> =
+            sqlx::query_as("SELECT id, path FROM items WHERE parent_id = ? AND kind = 'season' AND path IS NOT NULL")
+                .bind(show)
+                .fetch_all(&mut *tx)
+                .await?;
+        for (season, path) in seasons {
+            if left_folders.iter().any(|folder| Path::new(&path).starts_with(folder)) {
+                sqlx::query("UPDATE items SET path = NULL WHERE id = ?").bind(season).execute(&mut *tx).await?;
+            }
+        }
         update_counts(&mut tx, lib.id).await?;
     }
     tx.commit().await?;
@@ -698,5 +806,59 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(kept, [(1, Some(20), None), (3, Some(30), Some("TV-14".to_owned()))]);
+    }
+
+    /// Shows a scan makes one keep everyone out that either did: a rating by
+    /// hand or a label that lets people in was said of one of them.
+    #[tokio::test]
+    async fn a_merged_show_keeps_the_strictest_limits_of_both() {
+        let dir = crate::testing::tempdir();
+        let db = Db::open(&dir.path().join("pley.db")).await.unwrap();
+        for sql in [
+            "INSERT INTO libraries (id, name, kind, paths, created_at) VALUES (1, 'Shows', 'shows', '[]', 0)",
+            "INSERT INTO users (id, username, password_hash, created_at, max_age) VALUES (2, 'kid', '', 0, 7)",
+            "INSERT INTO user_label_rules (user_id, label, kind) VALUES (2, 'Fine', 'show'), (2, 'Scary', 'hide')",
+            "INSERT INTO items (id, library_id, kind, key, title, sort_title, tmdb_id, content_rating, rating_age,
+                                metadata_at, added_at, updated_at)
+             VALUES (1, 1, 'show', 'a', 'A', 'a', 10, 'TV-MA', 17, 1, 0, 0), (2, 1, 'show', 'b', 'B', 'b', 10, 'TV-Y', 0, 1, 1, 0),
+                    (3, 1, 'show', 'c', 'C', 'c', 20, 'TV-Y', 0, 1, 0, 0), (4, 1, 'show', 'd', 'D', 'd', 20, 'TV-MA', 17, 1, 1, 0),
+                    (5, 1, 'show', 'e', 'E', 'e', 30, NULL, NULL, 1, 0, 0), (6, 1, 'show', 'f', 'F', 'f', 30, 'TV-Y', 0, 1, 1, 0),
+                    (7, 1, 'show', 'g', 'G', 'g', 40, NULL, NULL, NULL, 0, 0), (8, 1, 'show', 'h', 'H', 'h', 40, 'TV-MA', 17, 1, 1, 0),
+                    (9, 1, 'show', 'i', 'I', 'i', 50, 'TV-G', 0, 1, 0, 0), (10, 1, 'show', 'j', 'J', 'j', 50, 'TV-MA', 17, 1, 1, 0),
+                    (11, 1, 'show', 'k', 'K', 'k', 50, 'TV-14', 14, 1, 2, 0)",
+            "INSERT INTO item_overrides (item_id, field, value) VALUES (2, 'content_rating', 'TV-Y'),
+                    (3, 'content_rating', 'TV-Y'), (4, 'content_rating', 'TV-MA'), (6, 'content_rating', 'TV-Y'),
+                    (8, 'content_rating', 'TV-MA'), (10, 'content_rating', 'TV-MA'), (11, 'content_rating', 'TV-14')",
+            "INSERT INTO item_defaults (item_id, field, value) VALUES (3, 'content_rating', 'TV-PG')",
+            "INSERT INTO item_labels (item_id, label) VALUES (2, 'Fine'), (2, 'Scary'), (2, 'Ours'), (3, 'Fine'), (4, 'Fine')",
+        ] {
+            sqlx::query(sql).execute(&db.write).await.unwrap();
+        }
+        assert_eq!(same_titles(&db, 1).await.unwrap(), [(2, 1), (4, 3), (6, 5), (8, 7), (10, 9), (11, 9)]);
+        let rated: Vec<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT i.id, o.value FROM items i LEFT JOIN item_overrides o ON o.item_id = i.id AND o.field = 'content_rating'
+             ORDER BY i.id",
+        )
+        .fetch_all(&db.read)
+        .await
+        .unwrap();
+        // (Not fetched yet isn't the same as unrated; of three, the strictest.)
+        let adults = Some("TV-MA".to_owned());
+        assert_eq!(rated, [(1, None), (3, adults.clone()), (5, None), (7, adults.clone()), (9, adults)]);
+        let kept: Vec<(i64, Option<String>)> =
+            sqlx::query_as("SELECT item_id, value FROM item_defaults WHERE field = 'content_rating' ORDER BY item_id")
+                .fetch_all(&db.read)
+                .await
+                .unwrap();
+        // What the source gave, not an edit before.
+        let kept: Vec<(i64, Option<&str>)> = kept.iter().map(|(id, value)| (*id, value.as_deref())).collect();
+        assert_eq!(kept, [(3, Some("TV-PG")), (7, None), (9, Some("TV-G"))]);
+        let labels: Vec<(i64, String)> =
+            sqlx::query_as("SELECT item_id, label FROM item_labels ORDER BY item_id, label")
+                .fetch_all(&db.read)
+                .await
+                .unwrap();
+        let labels: Vec<(i64, &str)> = labels.iter().map(|(id, label)| (*id, label.as_str())).collect();
+        assert_eq!(labels, [(1, "Ours"), (1, "Scary"), (3, "Fine")]);
     }
 }

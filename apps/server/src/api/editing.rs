@@ -278,7 +278,14 @@ pub async fn rematch(
     let tmdb_id = body.tmdb_id.ok_or_else(|| AppError::bad_request("a movie or show is matched to a TMDB id"))?;
     // A movie matched to the title of another copy went into it: that's the
     // movie now.
-    let id = state.metadata.rematch(id, tmdb_id).await.map_err(AppError::Internal)?;
+    let lets_go = crate::library::merge::lets_shows_go(&state.db, id).await?;
+    let matched = state.metadata.rematch(id, tmdb_id).await;
+    if lets_go {
+        // What its files' names alone don't tell apart leaves in a scan,
+        // also when the new match's details didn't come.
+        state.scanner.enqueue(row.library_id, false);
+    }
+    let id = matched.map_err(AppError::Internal)?;
     state.events.send(ServerEvent::LibraryChanged { library_id: row.library_id });
     Ok(Json(detail(&state, user.id, id).await?))
 }

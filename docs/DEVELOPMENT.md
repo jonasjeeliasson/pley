@@ -82,8 +82,8 @@ again.
   title become one, each copy a version, whatever their files are called. So do
   shows matched to the same title of TMDB, TheTVDB or TVmaze, whatever their
   folders are called, with the episodes of each. Fix Match takes them apart
-  again, and so does a folder that gets another title's id, in its name or its
-  `tvshow.nfo`.
+  again, and so does a folder that gets another title's id, in its name, its
+  `tvshow.nfo` or its `.plexmatch`.
 - **Drives** (`drives.rs`). What tells a drive that is away from files that
   were deleted is in [API.md](API.md#drives-in-a-library-folder). On Windows,
   outside Docker, a library folder left empty keeps its titles.

@@ -138,7 +138,7 @@ pub(super) struct Folder {
     pub settled: bool,
     /// The show it leaves for one of its own, told apart from the one its
     /// name makes: that went into this show, and other folders of the name
-    /// stay there ([`follow_merged`]).
+    /// stay there ([`follow_merged`]), or fixing the show's match let it go.
     pub apart: Option<i64>,
 }
 
@@ -330,6 +330,13 @@ impl Merged {
             .collect()
     }
 
+    /// Whether fixing the match of `show` let go of the show that `folder`,
+    /// whose name makes the key `name`, was told apart as, by one of its
+    /// `ids` or by the folder.
+    fn let_go(&self, show: i64, name: &str, ids: &ItemIds, folder: &Path) -> bool {
+        self.apart.iter().any(|(key, from)| *from == show && tells(key, name, ids, folder))
+    }
+
     /// The names of the shows merged into `show`.
     fn names(&self, show: i64) -> impl Iterator<Item = &str> {
         self.aliases.iter().filter(move |(_, into)| *into == show).map(|(key, _)| name_key_of(key))
@@ -363,12 +370,14 @@ fn corrected(show: &KnownShow, ids: &ItemIds, known: Option<&HashSet<String>>) -
 /// `ids` of folders): its name makes a show again, unless other folders of
 /// the name stay, which it is told apart from then ([`Folder::apart`]). Nor
 /// any, once the folder the show is named after was: the show goes by what it
-/// says now. Returns what is let go so.
+/// says now. Folders that can't be read stay: `away` are the shows that have
+/// some, which may have the name. Returns what is let go so.
 fn follow_merged(
     folders: &mut [Folder],
     shows: &[KnownShow],
     merged: &Merged,
     ids: &HashMap<PathBuf, ItemIds>,
+    away: &HashSet<i64>,
 ) -> LetGo {
     let by_id: HashMap<i64, &KnownShow> = shows.iter().map(|s| (s.id, s)).collect();
     let followed = merged.followed(folders, ids);
@@ -401,7 +410,8 @@ fn follow_merged(
     for (i, show) in leaving {
         let name = (show, folders[i].key.clone());
         let by_id = name.1.starts_with("show:tmdb:");
-        if staying.contains(&name) && !gone.names.contains(&name) && !by_id {
+        let stays = staying.contains(&name) || away.contains(&show);
+        if stays && !gone.names.contains(&name) && !by_id {
             folders[i].apart = Some(show);
             continue;
         }
@@ -874,9 +884,13 @@ pub(super) async fn plan(
             // In a show matched by hand, a folder stays, whatever its files
             // say, unless that match let it go.
             let key = hinted_key(&name, hints.get(&path), &shared);
-            let by_hand = current
-                .and_then(|id| by_hand.get(&id))
-                .filter(|show| hints.contains_key(&path) && !merged.apart.contains(&(key.clone(), show.id)));
+            let by_hand = current.and_then(|id| by_hand.get(&id)).filter(|_| hints.contains_key(&path));
+            // (While an import holds folders in their shows, it stays too.)
+            let apart = by_hand
+                .filter(|_| !scan.held)
+                .filter(|show| hints.get(&path).is_some_and(|hint| merged.let_go(show.id, &key, &hint.ids(), &path)))
+                .map(|show| show.id);
+            let by_hand = by_hand.filter(|show| apart.is_none() && !merged.apart.contains(&(key.clone(), show.id)));
             let (key, settled) = match by_hand {
                 Some(show) => {
                     hints.remove(&path);
@@ -884,7 +898,7 @@ pub(super) async fn plan(
                 }
                 None => (key, false),
             };
-            Folder { key, path, current, settled, apart: None }
+            Folder { key, path, current, settled, apart }
         })
         .collect();
     let hinted: HashMap<PathBuf, ItemIds> = hints
@@ -916,7 +930,13 @@ pub(super) async fn plan(
         })
         .await?
     };
-    let let_go = follow_merged(&mut folders, &shows, &merged, &ids);
+    let away: HashSet<i64> = if scan.unavailable.is_empty() || ids.is_empty() {
+        HashSet::new()
+    } else {
+        let unread = |file: &str| scan.unavailable.iter().any(|folder| Path::new(file).starts_with(folder));
+        scan.known.iter().filter(|(file, _)| unread(file)).map(|(_, (show, _))| *show).collect()
+    };
+    let let_go = follow_merged(&mut folders, &shows, &merged, &ids, &away);
     // What a show with folders in the rest lets go may be those's too.
     let let_go_in_rest =
         scan.outside.as_ref().is_some_and(|outside| let_go.shows.iter().any(|show| outside.contains(show)));
@@ -1184,17 +1204,28 @@ mod tests {
     /// Places folders of the name "Lantern Bay", whose show went into show 1,
     /// of the key `into`.
     fn place_merged(
+        folders: Vec<Folder>,
+        into: &str,
+        others: &[KnownShow],
+        ids: &[(&str, ItemIds)],
+    ) -> (Placement, LetGo) {
+        place_merged_while(folders, into, others, ids, &HashSet::new())
+    }
+
+    /// As [`place_merged`], while shows `away` have folders that can't be read.
+    fn place_merged_while(
         mut folders: Vec<Folder>,
         into: &str,
         others: &[KnownShow],
         ids: &[(&str, ItemIds)],
+        away: &HashSet<i64>,
     ) -> (Placement, LetGo) {
         let matched = ItemIds { tmdb_id: Some(1), ..Default::default() };
         let mut shows = vec![KnownShow { matched, ..show(1, into, "/a/Lantern Bay (2020)") }];
         shows.extend_from_slice(others);
         let merged = Merged { aliases: vec![(KEY.to_owned(), 1)], ..Default::default() };
         let of = ids.iter().map(|(path, ids)| (PathBuf::from(path), ids.clone())).collect();
-        let gone = follow_merged(&mut folders, &shows, &merged, &of);
+        let gone = follow_merged(&mut folders, &shows, &merged, &of, away);
         (place(folders, &shows, &HashSet::from([KEY.to_owned()]), &[], false, nfo(ids)), gone)
     }
 
@@ -1224,6 +1255,12 @@ mod tests {
             place_merged(vec![folder("/b/Lantern Bay", Some(1))], into, &[], &[("/b/Lantern Bay", tvdb(9))]);
         assert_eq!(key(&placed, "/b/Lantern Bay"), KEY);
         assert_eq!(gone.names, HashSet::from([(1, KEY.to_owned())]));
+        // Not while a folder that can't be read may have it too.
+        let folders = vec![folder("/b/Lantern Bay", Some(1))];
+        let (placed, gone) =
+            place_merged_while(folders, into, &[], &[("/b/Lantern Bay", tvdb(9))], &HashSet::from([1]));
+        assert_eq!(key(&placed, "/b/Lantern Bay"), own);
+        assert!(gone.is_empty(), "{gone:?}");
     }
 
     #[test]
