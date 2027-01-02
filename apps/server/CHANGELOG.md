@@ -33,6 +33,8 @@ describes how they are made.
 
 - A show whose folders have different names, such as `Show (2022)` and `Show`,
   is listed once when both are matched to the same title.
+- Episodes numbered as parts right after the show's name, such as `Show.Part05.mkv`
+  and `Show.Pt.IV.mkv`, get that number.
 - On Linux and NAS systems, Pley no longer watches folders that scans skip, such
   as Synology's `@eaDir` and recycle bins, so large libraries are less likely to
   reach the system's limit on watched folders.
