@@ -8,6 +8,8 @@ describes how they are made.
 
 ## [Unreleased]
 
+## [0.2.2] - 2027-01-02
+
 ### Added
 
 - Italian (Italiano), for your account or on this TV.
@@ -810,7 +812,8 @@ On webOS 11:
 - First release with a version of its own (builds before it carried 0.2.0,
   the version every app shared).
 
-[Unreleased]: https://github.com/pley-media-server/pley/compare/release-2027-01-01...HEAD
+[Unreleased]: https://github.com/pley-media-server/pley/compare/release-2027-01-02...HEAD
+[0.2.2]: https://github.com/pley-media-server/pley/releases/tag/release-2027-01-02
 [0.2.1]: https://github.com/pley-media-server/pley/releases/tag/release-2027-01-01
 [0.2.0]: https://github.com/pley-media-server/pley/releases/tag/release-2026-12-29
 [0.1.28]: https://github.com/pley-media-server/pley/releases/tag/release-2026-12-23
