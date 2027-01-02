@@ -8,6 +8,8 @@ describes how they are made.
 
 ## [Unreleased]
 
+## [0.1.20] - 2027-01-02
+
 ### Added
 
 - AppImage managers, such as AppManager and AppImageUpdate, can find new
@@ -227,7 +229,8 @@ On a Mac:
 - First release with a version of its own (builds before it carried 0.2.0,
   the version every app shared).
 
-[Unreleased]: https://github.com/pley-media-server/pley/compare/release-2026-12-29...HEAD
+[Unreleased]: https://github.com/pley-media-server/pley/compare/release-2027-01-02...HEAD
+[0.1.20]: https://github.com/pley-media-server/pley/releases/tag/release-2027-01-02
 [0.1.19]: https://github.com/pley-media-server/pley/releases/tag/release-2026-12-29
 [0.1.18]: https://github.com/pley-media-server/pley/releases/tag/release-2026-12-22
 [0.1.17]: https://github.com/pley-media-server/pley/releases/tag/release-2026-12-16

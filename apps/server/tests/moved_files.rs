@@ -311,7 +311,7 @@ async fn episodes_their_folders_number_now_keep_their_state() {
 }
 
 /// Episodes listed by their names before a part numbered them (migration
-/// 0113) go where they belong at the next scan.
+/// 0115) go where they belong at the next scan.
 #[tokio::test]
 async fn episodes_named_as_parts_now_keep_their_state() {
     let app = TestApp::new().await;
@@ -347,7 +347,7 @@ async fn episodes_named_as_parts_now_keep_their_state() {
         progress(&app, &admin, *id, 40_000).await;
     }
     sqlx::query("UPDATE media_files SET probed = 1").execute(&app.state.db.write).await.unwrap();
-    let migration = include_str!("../migrations/0113_episodes_named_as_parts.sql");
+    let migration = include_str!("../migrations/0115_episodes_named_as_parts.sql");
     let marked = sqlx::query(migration).execute(&app.state.db.write).await.unwrap();
     assert_eq!(marked.rows_affected(), 3);
     rescan(&app, &admin, tv).await;

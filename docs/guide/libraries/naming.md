@@ -43,7 +43,9 @@ tv/
 - A part right after the show's name is the episode: `Paper Lanterns Part 5.mkv`,
   or `Paper Lanterns Pt IV.mkv`.
 - A show can be on several drives. Give its folder the same name on each. Folders
-  with different names are one show once they have the same match.
+  with different names are one show once they have the same match, unless the
+  name or the NFO file of one doesn't fit it. See [why a show is listed
+  twice](../troubleshooting/library.md#a-show-is-listed-twice).
 - Two shows with the same name need the year in the folder's name, or [an
   id](#add-an-id-to-get-the-right-match).
 

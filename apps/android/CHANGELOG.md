@@ -8,6 +8,8 @@ describes how they are made.
 
 ## [Unreleased]
 
+## [0.1.37] - 2027-01-02
+
 ### Added
 
 - Italian (Italiano).
@@ -1270,7 +1272,8 @@ On Android TV:
 - First release with a version of its own (builds before it carried 0.2.0,
   the version every app shared).
 
-[Unreleased]: https://github.com/pley-media-server/pley/compare/release-2027-01-01...HEAD
+[Unreleased]: https://github.com/pley-media-server/pley/compare/release-2027-01-02...HEAD
+[0.1.37]: https://github.com/pley-media-server/pley/releases/tag/release-2027-01-02
 [0.1.36]: https://github.com/pley-media-server/pley/releases/tag/release-2027-01-01
 [0.1.35]: https://github.com/pley-media-server/pley/releases/tag/release-2026-12-30
 [0.1.34]: https://github.com/pley-media-server/pley/releases/tag/release-2026-12-29
