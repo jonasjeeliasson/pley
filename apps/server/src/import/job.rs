@@ -1002,7 +1002,7 @@ impl Importer {
             again: false,
             playlists_counted: HashSet::new(),
             fetched: false,
-            unfetched: HashSet::new(),
+            unfetched: Vec::new(),
             paired: Vec::new(),
         };
         tokio::spawn(run.go(choices));
@@ -1231,8 +1231,9 @@ struct Run {
     playlists_counted: HashSet<i64>,
     /// Whether the fetch has been asked for.
     fetched: bool,
-    /// Libraries with titles it split whose details are still to fetch.
-    unfetched: HashSet<i64>,
+    /// Titles it split from others whose details are still to fetch, each
+    /// with its library.
+    unfetched: Vec<(i64, i64)>,
     /// Pley's libraries brought into.
     paired: Vec<i64>,
 }
@@ -1343,7 +1344,7 @@ impl Run {
             }
         }
         // So do those with titles it split.
-        for library in self.unfetched.drain() {
+        for library in self.unfetched.drain(..).map(|(library, _)| library).collect::<HashSet<_>>() {
             self.state.scanner.enqueue_metadata(library);
         }
         // Only a run that finished has every label it could bring on Pley's
@@ -1480,7 +1481,7 @@ impl Run {
         let (mut matches, titles) = self.match_as_scanned(&paired, &folders).await?;
         let pley_libraries: Vec<i64> = paired.iter().map(|p| p.library_id).collect();
         let index = Index::load(&self.state.db, &pley_libraries).await?;
-        let (index, _) = self.split(bring, &pley_libraries, &titles, index, &mut matches, None).await?;
+        let index = self.split(bring, &titles, index, &mut matches, &Matches::default()).await?;
         self.bring(bring, &paired, &people, &titles, &index, &matches).await?;
         self.importer.set(&self.state, self.admin, |p| p.first_pass_done = true);
         for person in &people {
@@ -1507,25 +1508,28 @@ impl Run {
             titles.push(self.find(library, &index, &folders, &mut again).await?);
             self.advance(1);
         }
-        let (index, split) = self.split(bring, &pley_libraries, &titles, index, &mut again, Some(&matches)).await?;
+        let index = self.split(bring, &titles, index, &mut again, &matches).await?;
         let found = again.since(&matches);
         let mut brought = Ok(());
         if !found.is_empty() {
             brought = self.bring(bring, &paired, &people, &titles, &index, &found).await;
         }
         // No fetch follows this time, whether or not all of it was brought.
+        let split = std::mem::take(&mut self.unfetched);
         let mut all = true;
-        for id in split {
-            if let Err(e) = self.state.metadata.refresh_unmerged(id).await {
+        for (_, id) in &split {
+            if let Err(e) = self.state.metadata.refresh_unmerged(*id).await {
                 all = false;
                 tracing::warn!("metadata for title {id}, split by the Plex import, failed: {e:#}");
             }
         }
-        for library in self.unfetched.drain().filter(|_| all) {
-            sqlx::query("UPDATE libraries SET details_pending = 0 WHERE id = ?")
-                .bind(library)
-                .execute(&self.state.db.write)
-                .await?;
+        if all {
+            for library in split.into_iter().map(|(library, _)| library).collect::<HashSet<_>>() {
+                sqlx::query("UPDATE libraries SET details_pending = 0 WHERE id = ?")
+                    .bind(library)
+                    .execute(&self.state.db.write)
+                    .await?;
+            }
         }
         brought?;
         if !found.is_empty() {
@@ -1541,35 +1545,32 @@ impl Run {
     /// each of Plex's then finds the one with its own files. Fix Match would
     /// split them in the middle, and give one what another has in Plex. Not
     /// for titles found `before`, which were brought theirs already. Returns
-    /// the index as it is after, and the titles made.
+    /// the index as it is after.
     async fn split(
         &mut self,
         bring: Bring,
-        libraries: &[i64],
         titles: &[Titles],
         index: Index,
         matches: &mut Matches,
-        before: Option<&Matches>,
-    ) -> ImportResult<(Index, Vec<i64>)> {
-        let mut made = Vec::new();
+        before: &Matches,
+    ) -> ImportResult<Index> {
         if !bring.edits || !self.state.metadata.tmdb_enabled() {
-            return Ok((index, made));
+            return Ok(index);
         }
         let matched = || titles.iter().flat_map(|t| &t.ids).filter_map(|ids| Some((ids.key.as_str(), ids.tmdb?)));
         let mut split = HashSet::new();
-        for (key, tmdb) in matched().filter(|(key, _)| before.is_none_or(|before| before.get(key).is_none())) {
+        for (key, tmdb) in matched().filter(|(key, _)| before.get(key).is_none()) {
             let Some(id) = matches.get(key).filter(|id| index.is_merged(*id) && !split.contains(id)) else { continue };
             if index.tmdb(id).is_none_or(|ours| ours == tmdb) || fixed_in_pley(&self.state.db, id).await? {
                 continue;
             }
             self.cancelled()?;
             match self.state.metadata.split_title(id).await {
-                Ok(titles) => {
+                Ok(made) => {
                     split.insert(id);
-                    if titles.is_empty() {
+                    if made.is_empty() {
                         continue;
                     }
-                    made.extend(titles);
                     // Also for a server that stops before they're fetched.
                     let library: i64 = sqlx::query_scalar(
                         "UPDATE libraries SET details_pending = 1 WHERE id = (SELECT library_id FROM items WHERE id = ?)
@@ -1578,17 +1579,17 @@ impl Run {
                     .bind(id)
                     .fetch_one(&self.state.db.write)
                     .await?;
-                    self.unfetched.insert(library);
+                    self.unfetched.extend(made.into_iter().map(|title| (library, title)));
                 }
                 Err(e) => tracing::debug!("the Plex import couldn't split title {id}: {e:#}"),
             }
         }
         if split.is_empty() {
-            return Ok((index, made));
+            return Ok(index);
         }
-        let now = Index::load(&self.state.db, libraries).await?;
+        let now = Index::load(&self.state.db, &self.paired).await?;
         matches.follow(&split, &index, &now, matched());
-        Ok((now, made))
+        Ok(now)
     }
 
     /// What the import brings for the titles in `matches`, as `bring` says.

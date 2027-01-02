@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::parse::{episode_prefix, film_like_season, season_from_dir, show_dir, title_and_year};
 use super::walk::{Walked, is_strm};
-use super::{FolderKind, LibraryKind};
+use super::{FolderKind, LibraryKind, LibraryRow, plexmatch};
 use crate::util::normalize_key;
 
 /// The root to give the episode parser, or None for a movie. A show
@@ -56,26 +56,30 @@ pub(super) fn show_folders<'a>(nfo_files: impl Iterator<Item = &'a PathBuf>) -> 
         .collect()
 }
 
+/// The folder that a scan reads the name of each of the episodes `files` from,
+/// by file: the library's own, or in a mixed one the folder that the show's is
+/// in.
+pub(super) fn naming_roots(files: Vec<PathBuf>, lib: &LibraryRow, read_nfo: bool) -> HashMap<PathBuf, PathBuf> {
+    let (roots, auto) = (lib.paths(), lib.auto_folders());
+    let shows: HashMap<&PathBuf, HashSet<PathBuf>> =
+        auto.iter().map(|root| (root, shows_above(&files, root, read_nfo))).collect();
+    let named_from = |file: &Path| {
+        let root = roots.iter().filter(|r| file.starts_with(r)).max_by_key(|r| r.as_os_str().len())?;
+        let show = shows.get(root).and_then(|shows| episode_root(file, root, shows));
+        Some(show.unwrap_or(root).to_path_buf())
+    };
+    files.iter().filter_map(|file| Some((file.clone(), named_from(file)?))).collect()
+}
+
 /// As the scan finds `shows` for [`classify`], for `files` under `root`
 /// alone: those of the folders they are in that hold such a file.
-pub(super) fn shows_above(files: &[PathBuf], root: &Path, read_nfo: bool) -> HashSet<PathBuf> {
+fn shows_above(files: &[PathBuf], root: &Path, read_nfo: bool) -> HashSet<PathBuf> {
     let above = |file: &PathBuf| -> Vec<PathBuf> {
         file.ancestors().skip(1).take_while(|dir| *dir != root).map(Path::to_path_buf).collect()
     };
     let dirs: BTreeSet<PathBuf> = files.iter().filter(|file| file.starts_with(root)).flat_map(above).collect();
-    let mut shows = HashSet::new();
-    let mut hinted: HashSet<PathBuf> = HashSet::new();
-    // Folders come before those in them.
-    for dir in dirs {
-        let season = dir.file_name().and_then(|name| name.to_str()).is_some_and(|n| season_from_dir(n).is_some());
-        if !season && dir.join(".plexmatch").is_file() && !dir.ancestors().any(|above| hinted.contains(above)) {
-            hinted.insert(dir.clone());
-        }
-        if read_nfo && dir.join("tvshow.nfo").is_file() {
-            shows.insert(dir);
-        }
-    }
-    shows.extend(hinted);
+    let mut shows = plexmatch::outermost_shows(dirs.iter().filter(|dir| dir.join(".plexmatch").is_file()));
+    shows.extend(dirs.into_iter().filter(|dir| read_nfo && dir.join("tvshow.nfo").is_file()));
     shows
 }
 

@@ -29,8 +29,9 @@
 //!
 //! The folders of a show that went into another, matched to the same title
 //! ([`super::merge`]), stay in that one whatever their names and the ids they
-//! had then. One that got other ids since was corrected by its owner: its
-//! name makes a show of its own again ([`corrected`]).
+//! had then. One that got other ids since was corrected by its owner
+//! ([`corrected`]): its name makes a show again, or, while other folders of
+//! that name stay, its ids or the folder itself do ([`Folder::apart`]).
 //!
 //! A show's folders are placed together. A scan of the part of a library
 //! that changed takes those of the rest to be as they were: when a folder
@@ -109,7 +110,12 @@ fn apart_key(key: &str, ids: &ItemIds, folder: &Path, taken: impl Fn(&str) -> bo
     .into_iter()
     .flatten()
     .find(|key| !taken(key))
-    .unwrap_or_else(|| format!("{key}:folder:{}", path_str(folder)))
+    .unwrap_or_else(|| folder_key(key, folder))
+}
+
+/// The key of a show of the name `key` that only its folder tells apart.
+fn folder_key(key: &str, folder: &Path) -> String {
+    format!("{key}:folder:{}", path_str(folder))
 }
 
 /// The ids in a show folder's name.
@@ -350,28 +356,27 @@ impl Merged {
 /// for a source matched them to the same title all the same. A match made by
 /// hand comes before what files say.
 fn corrected(show: &KnownShow, ids: &ItemIds, known: Option<&HashSet<String>>) -> bool {
-    if show.rematched || *ids == ItemIds::default() {
+    if show.rematched {
         return false;
     }
-    let matched: HashSet<String> = each_id(&show.matched).collect();
-    let is_new = |id: String| !matched.contains(&id) && !known.is_some_and(|known| known.contains(&id));
-    let new = ItemIds {
-        tmdb_id: ids.tmdb_id.filter(|id| is_new(format!("tmdb:{id}"))),
-        imdb_id: ids.imdb_id.clone().filter(|id| is_new(format!("imdb:{id}"))),
-        tvdb_id: ids.tvdb_id.filter(|id| is_new(format!("tvdb:{id}"))),
-        tvmaze_id: ids.tvmaze_id.filter(|id| is_new(format!("tvmaze:{id}"))),
-    };
-    new == *ids || new.conflicts_with(&show.matched)
+    let matched: Vec<String> = each_id(&show.matched).collect();
+    let (old, new): (Vec<String>, Vec<String>) =
+        each_id(ids).partition(|id| matched.contains(id) || known.is_some_and(|known| known.contains(id)));
+    // (A new id of a source the match has one of differs from that one.)
+    let source = |id: &str| id.split(':').next().map(str::to_owned);
+    let differs = |id: &String| matched.iter().any(|matched| source(matched) == source(id));
+    !new.is_empty() && (old.is_empty() || new.iter().any(differs))
 }
 
 /// Folders whose show went into another ([`super::merge`]) take the key of
 /// that one's name: those in it, and new ones with a name that made a show
 /// merged into it. Not one that was corrected since ([`corrected`], by the
 /// `ids` of folders): its name makes a show again, unless other folders of
-/// the name stay, which it is told apart from then ([`Folder::apart`]). Nor
-/// any, once the folder the show is named after was: the show goes by what it
-/// says now. Folders that can't be read stay: `away` are the shows that have
-/// some, which may have the name. Returns what is let go so.
+/// the name stay, which it is told apart from then ([`Folder::apart`]). When
+/// it is the folder the show is named after, every name merged into the show
+/// is let go, as the show goes by what that folder says now. Folders that
+/// can't be read stay: `away` are the shows that have some, which may have
+/// the name. Returns what is let go so.
 fn follow_merged(
     folders: &mut [Folder],
     shows: &[KnownShow],
@@ -383,7 +388,7 @@ fn follow_merged(
     let followed = merged.followed(folders, ids);
     let mut gone = LetGo::default();
     let into: HashSet<i64> = merged.aliases.iter().map(|(_, show)| *show).collect();
-    let mut leaving: Vec<(usize, i64)> = Vec::new();
+    let mut leaving: Vec<(usize, i64, &ItemIds)> = Vec::new();
     for (i, (folder, follows)) in folders.iter().zip(&followed).enumerate() {
         let Some(ids) = ids.get(&folder.path) else { continue };
         let own = |id: &i64| {
@@ -399,25 +404,25 @@ fn follow_merged(
             gone.ids.extend(each_id(ids).map(|id| (show.id, id)));
             gone.names.extend(merged.names(show.id).map(|name| (show.id, name.to_owned())));
         } else {
-            leaving.push((i, show.id));
+            leaving.push((i, show.id, ids));
         }
     }
-    let left: HashSet<usize> = leaving.iter().map(|(i, _)| *i).collect();
+    let left: HashSet<usize> = leaving.iter().map(|(i, ..)| *i).collect();
     let staying: HashSet<(i64, String)> = (folders.iter().zip(&followed).enumerate())
         .filter(|(i, _)| !left.contains(i))
         .filter_map(|(_, (folder, show))| Some(((*show)?, folder.key.clone())))
         .collect();
-    for (i, show) in leaving {
+    for (i, show, ids) in leaving {
         let name = (show, folders[i].key.clone());
-        let by_id = name.1.starts_with("show:tmdb:");
+        // (Folders with one TMDB id in their names are always one show.)
+        let one_show = name.1.starts_with("show:tmdb:");
         let stays = staying.contains(&name) || away.contains(&show);
-        if stays && !gone.names.contains(&name) && !by_id {
+        if stays && !gone.names.contains(&name) && !one_show {
             folders[i].apart = Some(show);
             continue;
         }
-        gone.ids.extend(ids.get(&folders[i].path).into_iter().flat_map(each_id).map(|id| (show, id)));
-        // (Folders with one TMDB id in their names are always one show.)
-        if !by_id || !staying.contains(&name) {
+        gone.ids.extend(each_id(ids).map(|id| (show, id)));
+        if !one_show || !staying.contains(&name) {
             gone.names.insert(name);
         }
     }
@@ -485,9 +490,7 @@ pub(super) async fn remember_ids(conn: &mut SqliteConnection, into: i64, from: i
 /// Whether the key `key` is told apart from others of the name `name` by one
 /// of `folder`'s `ids`, or by that folder.
 fn tells(key: &str, name: &str, ids: &ItemIds, folder: &Path) -> bool {
-    name_key_of(key) == name
-        && key.len() > name.len()
-        && (ids_in_key(key).shares_with(ids) || *key == format!("{name}:folder:{}", path_str(folder)))
+    name_key_of(key) == name && (ids_in_key(key).shares_with(ids) || key == folder_key(name, folder))
 }
 
 /// Of the keys of the shows merged into the show `key` (`aliases`), the one
@@ -516,14 +519,15 @@ pub(super) fn merged_from<'a>(
     }
 }
 
-/// The key of the show that the show of `key` went into ([`super::merge`]).
-pub(super) async fn merged_key(
+/// The show that the show of `key` went into ([`super::merge`]), and its key.
+pub(super) async fn merged_into(
     conn: &mut SqliteConnection,
     library_id: i64,
     key: &str,
-) -> sqlx::Result<Option<String>> {
-    sqlx::query_scalar(
-        "SELECT i.key FROM item_aliases a JOIN items i ON i.id = a.item_id WHERE a.library_id = ? AND a.key = ?",
+) -> sqlx::Result<Option<(i64, String)>> {
+    sqlx::query_as(
+        "SELECT i.id, i.key FROM item_aliases a JOIN items i ON i.id = a.item_id
+         WHERE a.library_id = ? AND a.key = ? AND i.kind = 'show'",
     )
     .bind(library_id)
     .bind(key)
@@ -881,18 +885,17 @@ pub(super) async fn plan(
             let name = parse_episode(&file.path, file.naming_root());
             // The show with the most of them, the oldest of those.
             let current = counts.iter().max_by_key(|&(id, n)| (*n, Reverse(*id))).map(|(id, _)| *id);
+            let hint = hints.get(&path);
+            let key = hinted_key(&name, hint, &shared);
             // In a show matched by hand, a folder stays, whatever its files
             // say, unless that match let it go.
-            let key = hinted_key(&name, hints.get(&path), &shared);
-            let by_hand = current.and_then(|id| by_hand.get(&id)).filter(|_| hints.contains_key(&path));
-            // (While an import holds folders in their shows, it stays too.)
-            let apart = by_hand
-                .filter(|_| !scan.held)
-                .filter(|show| hints.get(&path).is_some_and(|hint| merged.let_go(show.id, &key, &hint.ids(), &path)))
-                .map(|show| show.id);
-            let by_hand = by_hand.filter(|show| apart.is_none() && !merged.apart.contains(&(key.clone(), show.id)));
-            let (key, settled) = match by_hand {
-                Some(show) => {
+            let fixed = hint.zip(current.and_then(|id| by_hand.get(&id)));
+            let apart = fixed
+                .filter(|(hint, show)| !scan.held && merged.let_go(show.id, &key, &hint.ids(), &path))
+                .map(|(_, show)| show.id);
+            let stays = fixed.filter(|(_, show)| apart.is_none() && !merged.apart.contains(&(key.clone(), show.id)));
+            let (key, settled) = match stays {
+                Some((_, show)) => {
                     hints.remove(&path);
                     (name_key_of(&show.key).to_owned(), merged.names(show.id).next().is_some())
                 }
@@ -937,9 +940,6 @@ pub(super) async fn plan(
         scan.known.iter().filter(|(file, _)| unread(file)).map(|(_, (show, _))| *show).collect()
     };
     let let_go = follow_merged(&mut folders, &shows, &merged, &ids, &away);
-    // What a show with folders in the rest lets go may be those's too.
-    let let_go_in_rest =
-        scan.outside.as_ref().is_some_and(|outside| let_go.shows.iter().any(|show| outside.contains(show)));
     // Of a scan of part of the library, the shows it touches (by their files,
     // or by their folders' names) that have show folders in the rest too.
     let spread: HashSet<i64> = match &scan.outside {
@@ -1008,7 +1008,8 @@ pub(super) async fn plan(
     };
     nfos.lock().insert(library_id, cache);
     placement.let_go = let_go;
-    if let_go_in_rest {
+    // What a show with folders in the rest lets go may be those's too.
+    if scan.outside.as_ref().is_some_and(|outside| placement.let_go.shows.iter().any(|show| outside.contains(show))) {
         return Ok(None);
     }
 
@@ -1049,9 +1050,9 @@ pub(super) async fn plan(
     Ok(Some((placement, moving)))
 }
 
-/// Before the scan writes: shows take the keys and are named after the
-/// folders [`place`] says, and the seasons of a show in a folder that leaves it lose their
-/// folder until [`season_folders`] finds them another.
+/// Before the scan writes: names let go make shows of their own again, and
+/// the ids that said so are remembered; shows take the keys and are named after the
+/// folders [`place`] says, and folders leave their shows ([`leave_folder`]).
 pub(super) async fn prepare(conn: &mut SqliteConnection, placement: &Placement) -> sqlx::Result<()> {
     for (show, name) in &placement.let_go.names {
         sqlx::query(
@@ -1081,15 +1082,22 @@ pub(super) async fn prepare(conn: &mut SqliteConnection, placement: &Placement) 
             .await?;
     }
     for (folder, show) in &placement.leaving {
-        let seasons: Vec<(i64, Option<String>)> =
-            sqlx::query_as("SELECT id, path FROM items WHERE parent_id = ? AND kind = 'season'")
-                .bind(show)
-                .fetch_all(&mut *conn)
-                .await?;
-        for (season, path) in seasons {
-            if path.is_some_and(|path| Path::new(&path).starts_with(folder)) {
-                sqlx::query("UPDATE items SET path = NULL WHERE id = ?").bind(season).execute(&mut *conn).await?;
-            }
+        leave_folder(conn, *show, folder).await?;
+    }
+    Ok(())
+}
+
+/// The seasons of show `show` in `folder`, which leaves it, lose their folder
+/// until [`season_folders`] finds them another.
+pub(super) async fn leave_folder(conn: &mut SqliteConnection, show: i64, folder: &Path) -> sqlx::Result<()> {
+    let seasons: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, path FROM items WHERE parent_id = ? AND kind = 'season' AND path IS NOT NULL")
+            .bind(show)
+            .fetch_all(&mut *conn)
+            .await?;
+    for (season, path) in seasons {
+        if Path::new(&path).starts_with(folder) {
+            sqlx::query("UPDATE items SET path = NULL WHERE id = ?").bind(season).execute(&mut *conn).await?;
         }
     }
     Ok(())

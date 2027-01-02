@@ -463,6 +463,21 @@ impl Scanner {
         Adding { scanner: self.clone(), library: library_id }
     }
 
+    /// Fix Match: matches movie or show `id` of a library to a TMDB entry.
+    /// Returns its id after ([`MetadataAgent::rematch`]).
+    pub async fn fix_match(self: &Arc<Self>, library_id: i64, id: i64, tmdb_id: i64) -> anyhow::Result<i64> {
+        let lets_go = super::merge::lets_shows_go(&self.db, id).await?;
+        let matched = self.metadata.rematch(id, tmdb_id).await;
+        if lets_go {
+            // What its files' names alone don't tell apart leaves in a scan,
+            // also when the new match's details didn't come.
+            self.enqueue(library_id, false);
+        }
+        let id = matched?;
+        self.events.send(ServerEvent::LibraryChanged { library_id });
+        Ok(id)
+    }
+
     /// Scans of `libraries` leave copies of a title unmerged, and show
     /// folders in their shows, until the answer is dropped: an import's,
     /// while it brings what was done with the titles it found by their ids.
@@ -1717,12 +1732,7 @@ impl Scanner {
         let context = NfoContext {
             read: self.metadata.read_nfo(),
             roots: lib.paths(),
-            auto: lib
-                .mixed_folders()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|(root, kind)| (kind == super::FolderKind::Auto).then_some(root))
-                .collect(),
+            auto: lib.auto_folders(),
             shows: super::mixed::show_folders(walked.nfo_files.keys())
                 .into_iter()
                 .chain(hints.show_folders())
@@ -2118,14 +2128,7 @@ impl<'a> Writer<'a> {
         if own.is_some() {
             return Ok(own);
         }
-        let into: Option<i64> = sqlx::query_scalar(
-            "SELECT i.id FROM item_aliases a JOIN items i ON i.id = a.item_id
-             WHERE a.library_id = ? AND a.key = ? AND i.kind = 'show'",
-        )
-        .bind(self.library_id)
-        .bind(key)
-        .fetch_optional(&mut *conn)
-        .await?;
+        let into = super::shows::merged_into(conn, self.library_id, key).await?.map(|(id, _)| id);
         if let Some(id) = into {
             self.cache(key.to_owned(), id);
         }
@@ -2249,17 +2252,13 @@ impl<'a> Writer<'a> {
             }
             None => {
                 let key = super::shows::name_key(&name.show, name.show_year, name.show_tmdb_id);
-                super::shows::merged_key(conn, self.library_id, &key).await?.unwrap_or(key)
+                super::shows::merged_into(conn, self.library_id, &key).await?.map_or(key, |(_, key)| key)
             }
         };
         let show_id = self.container(conn, show_item(show_key, &name)).await?;
 
-        let mut season =
-            NewItem::new("season", format!("season:{show_id}:{}", name.season), season_title(name.season.into()));
-        season.parent_id = Some(show_id);
-        season.idx = Some(name.season);
-        season.path = name.season_dir.as_deref().map(path_str);
-        let season_id = self.container(conn, season).await?;
+        let season_id =
+            self.container(conn, season_item(show_id, &name.season.to_string(), name.season, &name)).await?;
 
         let title = episode_title(&name, &file.path);
         let key = match name.episode {
@@ -2575,6 +2574,15 @@ fn show_item(key: String, name: &EpisodeName) -> NewItem {
     show
 }
 
+/// The season `number` of show `show_id`, whose key ends in `rest`.
+fn season_item(show_id: i64, rest: &str, number: i32, name: &EpisodeName) -> NewItem {
+    let mut season = NewItem::new("season", format!("season:{show_id}:{rest}"), season_title(number.into()));
+    season.parent_id = Some(show_id);
+    season.idx = Some(number);
+    season.path = name.season_dir.as_deref().map(path_str);
+    season
+}
+
 /// The same episode as `episode`, in the show `show_key` that the file at
 /// `path` goes to ([`super::merge::split_show`]).
 pub(super) async fn episode_apart(
@@ -2594,10 +2602,7 @@ pub(super) async fn episode_apart(
             .bind(episode)
             .fetch_one(&mut *conn)
             .await?;
-    let mut season = NewItem::new("season", format!("season:{show_id}:{}", rest(&key)), season_title(number.into()));
-    season.parent_id = Some(show_id);
-    season.idx = Some(number);
-    season.path = name.season_dir.as_deref().map(path_str);
+    let season = season_item(show_id, &rest(&key), number, &name);
     let season_id = upsert_item(conn, library_id, &season).await?;
     let (key, number, duration): (String, Option<i32>, Option<i64>) =
         sqlx::query_as("SELECT key, idx, duration_ms FROM items WHERE id = ?")

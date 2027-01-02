@@ -290,14 +290,14 @@ impl Matches {
         self.found.insert(rating_key.to_owned(), item);
     }
 
-    /// What's been found since `before`, which these matches grew from.
+    /// What's been found since `before`, which these matches grew from,
+    /// without what [`Self::follow`] goes by.
     pub fn since(&self, before: &Matches) -> Matches {
         let found = self.found.iter().filter(|(key, _)| !before.found.contains_key(*key));
         Matches {
             found: found.map(|(key, id)| (key.clone(), *id)).collect(),
-            by: self.by.clone(),
-            at: self.at.clone(),
             unclear: self.unclear.clone(),
+            ..Default::default()
         }
     }
 

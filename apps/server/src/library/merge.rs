@@ -24,6 +24,7 @@
 //! and episodes only one has go to the other, and an episode both have is one
 //! with a version from each. [`split_show`] undoes it.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -31,8 +32,8 @@ use sqlx::SqliteConnection;
 
 use super::parse::show_dir;
 use super::scanner::{ItemIds, episode_apart, movie_for_file, movie_key, update_counts};
-use super::shows::{merged_from, name_key_of, remember_ids, show_key};
-use super::{FolderKind, LibraryRow, mixed};
+use super::shows::{leave_folder, merged_from, name_key_of, remember_ids, show_key};
+use super::{LibraryRow, mixed};
 use crate::db::Db;
 use crate::util::now;
 
@@ -121,11 +122,13 @@ async fn merge_seasons(conn: &mut SqliteConnection, into: i64, from: i64) -> sql
                 .bind(season)
                 .execute(&mut *conn)
                 .await?;
-            sqlx::query("UPDATE items SET grandparent_id = ? WHERE parent_id = ? AND kind = 'episode'")
-                .bind(into)
-                .bind(season)
-                .execute(&mut *conn)
-                .await?;
+            sqlx::query(
+                "UPDATE items INDEXED BY items_parent SET grandparent_id = ? WHERE parent_id = ? AND kind = 'episode'",
+            )
+            .bind(into)
+            .bind(season)
+            .execute(&mut *conn)
+            .await?;
             continue;
         };
         for (episode, copy) in children(conn, "episode", same, season).await? {
@@ -151,7 +154,8 @@ async fn merge_seasons(conn: &mut SqliteConnection, into: i64, from: i64) -> sql
 }
 
 /// The seasons of show `from`, or the episodes of season `from` (`kind`),
-/// each with the same one of `into`, if it has it.
+/// each with the same one of `into`, if it has it. (`INDEXED BY`: see the
+/// scanner's `update_counts`.)
 async fn children(
     conn: &mut SqliteConnection,
     kind: &str,
@@ -159,7 +163,7 @@ async fn children(
     from: i64,
 ) -> sqlx::Result<Vec<(i64, Option<i64>)>> {
     sqlx::query_as(
-        "SELECT c.id, s.id FROM items c
+        "SELECT c.id, s.id FROM items c INDEXED BY items_parent
          LEFT JOIN items s ON s.library_id = c.library_id AND s.key = replace(c.key, ?3, ?4)
          WHERE c.parent_id = ?1 AND c.kind = ?2",
     )
@@ -171,15 +175,17 @@ async fn children(
     .await
 }
 
-/// Whether movie or show `from` goes into `into`: still matched to the same title
-/// (a match may have changed since the list was read), and not kept apart
-/// from it, by its own key or one merged into it.
+/// Whether movie or show `from` goes into `into`: still matched to the same
+/// title (a match may have changed since the list was read), and not kept
+/// apart from it, by its own key or one merged into it.
 async fn mergeable(conn: &mut SqliteConnection, library_id: i64, into: i64, from: i64) -> sqlx::Result<bool> {
+    let matches = [ids_of(conn, into).await?, ids_of(conn, from).await?];
+    let [Some(a), Some(b)] = matches else { return Ok(false) };
+    if !a.same_match(&b) {
+        return Ok(false);
+    }
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM items a JOIN items b
-                ON COALESCE(a.tmdb_id = b.tmdb_id, a.tvdb_id = b.tvdb_id, a.tvmaze_id = b.tvmaze_id)
-                WHERE a.id = ?2 AND b.id = ?3)
-            AND NOT EXISTS (SELECT 1 FROM titles_apart p WHERE p.library_id = ?1 AND (
+        "SELECT NOT EXISTS (SELECT 1 FROM titles_apart p WHERE p.library_id = ?1 AND (
                 (p.item_id = ?2 AND p.key IN (SELECT key FROM items WHERE id = ?3
                                               UNION ALL SELECT key FROM item_aliases WHERE item_id = ?3))
                 OR (p.item_id = ?3 AND p.key IN (SELECT key FROM items WHERE id = ?2
@@ -217,7 +223,7 @@ pub(super) async fn absorb(conn: &mut SqliteConnection, from: i64, into: i64) ->
 /// `into`'s wins, except what adds up: plays, watched, the latest position.
 async fn merge_into(conn: &mut SqliteConnection, into: i64, from: i64) -> sqlx::Result<()> {
     let statements = [
-        // Its files' keys now find `into`, and so do the keys of the movies
+        // Its files' keys now find `into`, and so do the keys of the titles
         // that went into it before.
         "INSERT INTO item_aliases (library_id, key, item_id) SELECT library_id, key, ?1 FROM items WHERE id = ?2
          ON CONFLICT(library_id, key) DO UPDATE SET item_id = excluded.item_id",
@@ -258,12 +264,19 @@ macro_rules! state_joined {
 }
 pub(super) use state_joined;
 
+/// The ids `item` is matched to.
+async fn ids_of(conn: &mut SqliteConnection, item: i64) -> sqlx::Result<Option<ItemIds>> {
+    sqlx::query_as("SELECT tmdb_id, imdb_id, tvdb_id, tvmaze_id FROM items WHERE id = ?")
+        .bind(item)
+        .fetch_optional(conn)
+        .await
+}
+
 /// A title matched by hand (Fix Match) is the title chosen, with the ids
 /// found for it, whatever `into`'s name finds, unless `into` was matched by
 /// hand too. What the edits of `into` cover was then another title's.
 async fn carry_match(conn: &mut SqliteConnection, into: i64, from: i64) -> sqlx::Result<()> {
-    let ids = "SELECT tmdb_id, imdb_id, tvdb_id, tvmaze_id FROM items WHERE id = ?";
-    let had: Option<ItemIds> = sqlx::query_as(ids).bind(into).fetch_optional(&mut *conn).await?;
+    let had = ids_of(conn, into).await?;
     let matched = sqlx::query(
         "UPDATE items SET tmdb_id = f.tmdb_id, imdb_id = f.imdb_id, tvdb_id = f.tvdb_id, tvmaze_id = f.tvmaze_id,
                           metadata_at = NULL
@@ -282,8 +295,8 @@ async fn carry_match(conn: &mut SqliteConnection, into: i64, from: i64) -> sqlx:
     if matched.rows_affected() == 0 {
         return Ok(());
     }
-    let has: ItemIds = sqlx::query_as(ids).bind(into).fetch_one(&mut *conn).await?;
-    if had.is_some_and(|had| had != ItemIds::default() && !had.shares_with(&has)) {
+    let has = ids_of(conn, into).await?;
+    if had.zip(has).is_some_and(|(had, has)| had != ItemIds::default() && !had.shares_with(&has)) {
         crate::overrides::rematched(conn, into).await?;
     }
     Ok(())
@@ -418,10 +431,10 @@ pub(super) async fn keep_limits(conn: &mut SqliteConnection, made: Place, was: P
 }
 
 /// Before show `from` goes into show `into`: what was said of `from` lets no
-/// one in who was kept from `into`. Its content rating set by hand goes when
-/// it is below the one `into` has, and is the show's when it is above that
-/// (none at all is above every age limit, but not one still to be fetched);
-/// its labels that only let people in go too.
+/// one in who was kept from `into`. Its labels that only let people in go,
+/// and so does its content rating set by hand when that is below the one
+/// `into` has. When it is above, it is the show's: none at all is above every
+/// age limit, but not one still to be fetched.
 async fn strictest_limits(conn: &mut SqliteConnection, into: i64, from: i64) -> sqlx::Result<()> {
     sqlx::query(
         "DELETE FROM item_labels
@@ -433,21 +446,38 @@ async fn strictest_limits(conn: &mut SqliteConnection, into: i64, from: i64) -> 
     .bind(from)
     .execute(&mut *conn)
     .await?;
-    let ages: Option<(Option<i64>, bool, Option<i64>)> = sqlx::query_as(
-        "SELECT i.rating_age, i.metadata_at IS NOT NULL, f.rating_age
+    let ages: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT i.rating_age, f.rating_age
          FROM items i JOIN items f ON f.id = ?2 JOIN item_overrides o ON o.item_id = f.id AND o.field = 'content_rating'
-         WHERE i.id = ?1",
+         WHERE i.id = ?1 AND (i.rating_age IS NOT NULL OR i.metadata_at IS NOT NULL)",
     )
     .bind(into)
     .bind(from)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((has, fetched, edited)) = ages else { return Ok(()) };
-    let statements: &[&str] = match (has, edited) {
-        (Some(has), Some(edited)) if edited < has => &LOOSER,
-        (None, Some(_)) if fetched => &LOOSER,
-        (Some(has), edited) if edited.is_none_or(|edited| edited > has) => &STRICTER,
-        _ => &[],
+    let Some((has, edited)) = ages else { return Ok(()) };
+    let age = |age: Option<i64>| age.unwrap_or(i64::MAX);
+    let statements: &[&str] = match age(edited).cmp(&age(has)) {
+        Ordering::Less => &["DELETE FROM item_overrides WHERE item_id = ?2 AND field = 'content_rating'"],
+        Ordering::Equal => &[],
+        Ordering::Greater => &[
+            // What `into` had is its default, unless that was an edit too.
+            "INSERT INTO item_defaults (item_id, field, value)
+             SELECT i.id, c.value, CASE c.value WHEN 'content_rating' THEN i.content_rating
+                                                WHEN 'content_rating_country' THEN i.content_rating_country
+                                                ELSE CAST(i.rating_age AS TEXT) END
+             FROM items i, json_each('[\"content_rating\", \"content_rating_country\", \"rating_age\"]') c
+             WHERE i.id = ?1
+               AND NOT EXISTS (SELECT 1 FROM item_overrides o WHERE o.item_id = i.id AND o.field = 'content_rating')
+             ON CONFLICT (item_id, field) DO UPDATE SET value = excluded.value",
+            "INSERT INTO item_overrides (item_id, field, value)
+             SELECT ?1, field, value FROM item_overrides WHERE item_id = ?2 AND field = 'content_rating'
+             ON CONFLICT (item_id, field) DO UPDATE SET value = excluded.value",
+            // At once: another show may go into this one next.
+            "UPDATE items SET content_rating = f.content_rating, content_rating_country = f.content_rating_country,
+                              rating_age = f.rating_age
+             FROM items f WHERE items.id = ?1 AND f.id = ?2",
+        ],
     };
     for sql in statements {
         sqlx::query(*sql).bind(into).bind(from).execute(&mut *conn).await?;
@@ -455,32 +485,10 @@ async fn strictest_limits(conn: &mut SqliteConnection, into: i64, from: i64) -> 
     Ok(())
 }
 
-/// The rating of `from` (`?2`) set by hand goes.
-const LOOSER: [&str; 1] = ["DELETE FROM item_overrides WHERE ?1 <> ?2 AND item_id = ?2 AND field = 'content_rating'"];
-
-/// It is the rating of `into` (`?1`), at once: another show may go into that
-/// one next. What `into` had is its default, unless that was an edit too.
-const STRICTER: [&str; 3] = [
-    "INSERT INTO item_defaults (item_id, field, value)
-     SELECT i.id, c.value, CASE c.value WHEN 'content_rating' THEN i.content_rating
-                                        WHEN 'content_rating_country' THEN i.content_rating_country
-                                        ELSE CAST(i.rating_age AS TEXT) END
-     FROM items i, json_each('[\"content_rating\", \"content_rating_country\", \"rating_age\"]') c
-     WHERE i.id = ?1 AND ?1 <> ?2
-       AND NOT EXISTS (SELECT 1 FROM item_overrides o WHERE o.item_id = i.id AND o.field = 'content_rating')
-     ON CONFLICT (item_id, field) DO UPDATE SET value = excluded.value",
-    "INSERT INTO item_overrides (item_id, field, value)
-     SELECT ?1, field, value FROM item_overrides WHERE item_id = ?2 AND field = 'content_rating'
-     ON CONFLICT (item_id, field) DO UPDATE SET value = excluded.value",
-    "UPDATE items SET content_rating = f.content_rating, content_rating_country = f.content_rating_country,
-                      rating_age = f.rating_age
-     FROM items f WHERE items.id = ?1 AND f.id = ?2",
-];
-
 /// Whether fixing the match of show `show` lets others go ([`split_show`]),
 /// some of whose files may leave it only in the next scan: it has shows that
 /// went into it, or that an earlier fix let go and no scan has made yet.
-pub async fn lets_shows_go(db: &Db, show: i64) -> sqlx::Result<bool> {
+pub(super) async fn lets_shows_go(db: &Db, show: i64) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM items i WHERE i.id = ?1 AND i.kind = 'show'
             AND (EXISTS (SELECT 1 FROM item_aliases a WHERE a.item_id = i.id)
@@ -677,16 +685,10 @@ pub async fn split_show(db: &Db, lib: &LibraryRow, show: i64, read_nfo: bool) ->
     for (file, path, root, episode, name) in leaving {
         left_folders.extend(show_dir(&path, root));
         let Some(was) = place(&mut tx, episode).await? else { continue };
-        let now = episode_apart(&mut tx, lib.id, &path, root, name.clone(), episode).await?;
+        let now = episode_apart(&mut tx, lib.id, &path, root, name, episode).await?;
         sqlx::query("UPDATE media_files SET item_id = ? WHERE id = ?")
             .bind(now[0])
             .bind(file)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("INSERT OR IGNORE INTO titles_apart (library_id, key, item_id) VALUES (?, ?, ?)")
-            .bind(lib.id)
-            .bind(name)
-            .bind(show)
             .execute(&mut *tx)
             .await?;
         keep_limits(&mut tx, now, was, last).await?;
@@ -721,15 +723,8 @@ pub async fn split_show(db: &Db, lib: &LibraryRow, show: i64, read_nfo: bool) ->
         }
         // A season that stays isn't read from a folder that left: the next
         // scan finds it another.
-        let seasons: Vec<(i64, String)> =
-            sqlx::query_as("SELECT id, path FROM items WHERE parent_id = ? AND kind = 'season' AND path IS NOT NULL")
-                .bind(show)
-                .fetch_all(&mut *tx)
-                .await?;
-        for (season, path) in seasons {
-            if left_folders.iter().any(|folder| Path::new(&path).starts_with(folder)) {
-                sqlx::query("UPDATE items SET path = NULL WHERE id = ?").bind(season).execute(&mut *tx).await?;
-            }
+        for folder in &left_folders {
+            leave_folder(&mut tx, show, folder).await?;
         }
         update_counts(&mut tx, lib.id).await?;
     }
@@ -737,9 +732,8 @@ pub async fn split_show(db: &Db, lib: &LibraryRow, show: i64, read_nfo: bool) ->
     Ok(made)
 }
 
-/// The folder that a scan reads the names of each of show `show`'s files
-/// from, by file: the library's own, or in a mixed one the folder that the
-/// show's is in.
+/// The folder that a scan reads the name of each of show `show`'s files from
+/// ([`mixed::naming_roots`]), by file.
 async fn naming_roots(
     db: &Db,
     lib: &LibraryRow,
@@ -753,22 +747,9 @@ async fn naming_roots(
     .bind(show)
     .fetch_all(&db.read)
     .await?;
-    let roots = lib.paths();
-    let mixed = lib.mixed_folders().unwrap_or_default();
-    let auto: Vec<PathBuf> =
-        mixed.into_iter().filter_map(|(root, kind)| (kind == FolderKind::Auto).then_some(root)).collect();
+    let lib = lib.clone();
     crate::util::blocking(move || {
-        let files: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
-        let shows: HashMap<&PathBuf, HashSet<PathBuf>> =
-            auto.iter().map(|root| (root, mixed::shows_above(&files, root, read_nfo))).collect();
-        let mut out = HashMap::new();
-        for file in &files {
-            let root = roots.iter().filter(|r| file.starts_with(r)).max_by_key(|r| r.as_os_str().len());
-            let Some(root) = root else { continue };
-            let naming = shows.get(root).and_then(|shows| mixed::episode_root(file, root, shows)).unwrap_or(root);
-            out.insert(file.clone(), naming.to_path_buf());
-        }
-        Ok(out)
+        Ok(mixed::naming_roots(files.into_iter().map(PathBuf::from).collect(), &lib, read_nfo))
     })
     .await
 }
