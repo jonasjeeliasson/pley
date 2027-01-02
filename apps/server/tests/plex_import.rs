@@ -1710,8 +1710,9 @@ async fn an_expired_sign_in_is_said_once_then_forgotten() {
 async fn shows_merged_by_a_wrong_match_take_plexs_each_its_own() {
     let plex = fake_plex_with(true).await;
     let folders = ["Harbor Lights (2019)", "Harbor.Lights"];
-    // Whichever of the two the show is named after.
-    for first in folders {
+    // Whichever of the two the show is named after, and also where a file
+    // isn't the one Plex has (another size): it goes by its number then.
+    for (first, size) in [(folders[0], 1024), (folders[1], 1024), (folders[0], 4000)] {
         let (app, _tmdb, open) = with_tmdb(&plex).await;
         open.send(true).unwrap();
         let admin = app.setup_admin().await;
@@ -1720,7 +1721,8 @@ async fn shows_merged_by_a_wrong_match_take_plexs_each_its_own() {
         let add = |folder: &str| {
             let numbers = if folder == folders[0] { [1, 2] } else { [2, 3] };
             for number in numbers {
-                app.media_file(&format!("series/{folder}/Season 01/Harbor Lights - S01E0{number}.mkv"), 1024);
+                let size = if folder == folders[1] && number == 2 { size } else { 1024 };
+                app.media_file(&format!("series/{folder}/Season 01/Harbor Lights - S01E0{number}.mkv"), size);
             }
         };
         add(first);
@@ -1758,9 +1760,52 @@ async fn shows_merged_by_a_wrong_match_take_plexs_each_its_own() {
                 .map(|(path, number, tmdb, watched)| (path.contains("(2019)"), number, tmdb, watched))
                 .collect();
             let own = [(true, 1, 9001, false), (true, 2, 9001, false), (false, 2, 9002, true), (false, 3, 9002, true)];
-            assert_eq!(found, own, "{first} first, scanned again: {scanned}");
+            assert_eq!(found, own, "{first} first, {size} bytes, scanned again: {scanned}");
         }
     }
+}
+
+/// An import stopped once it split a merged show leaves neither of the two
+/// without its details.
+#[tokio::test]
+async fn shows_split_by_an_import_that_stops_get_their_details() {
+    let (app, _tmdb, open) = with_tmdb(&fake_plex_with(true).await).await;
+    open.send(true).unwrap();
+    let admin = app.setup_admin().await;
+    let r = app.put("/api/settings", &admin, json!({"tmdb_api_key": "test-key"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    app.media_file("series/Harbor.Lights/Season 01/Harbor Lights - S01E03.mkv", 1024);
+    let series = app.library(&admin, "Series", "shows", "series").await;
+    app.media_file("series/Harbor Lights (2019)/Season 01/Harbor Lights - S01E01.mkv", 1024);
+    app.post(&format!("/api/libraries/{series}/scan"), &admin, json!({})).await;
+    app.wait_for_scans().await;
+    let shows = "SELECT COUNT(*) FROM items WHERE kind = 'show' AND library_id = ?";
+    assert_eq!(one(&app, shows, series).await, 1);
+
+    // It waits for TMDB as it gives the show that was there Plex's match; the
+    // other one's details were to come after that.
+    open.send(false).unwrap();
+    sign_in(&app, &admin).await;
+    let choices = json!({
+        "libraries": [{"key": "4", "library_id": series}],
+        "folders": [{"plex": "/plexdata/series", "pley": app.media_path("series")}],
+        "users": [],
+    });
+    let r = app.post("/api/import/plex/start", &admin, choices).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{:?}", r.body);
+    for _ in 0..400 {
+        if one(&app, shows, series).await == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(one(&app, shows, series).await, 2);
+    assert_eq!(app.delete("/api/import/plex", &admin).await.status, StatusCode::NO_CONTENT);
+    open.send(true).unwrap();
+    assert_eq!(finished(&app, &admin).await["state"], "cancelled");
+    app.wait_for_scans().await;
+    let without = "SELECT COUNT(*) FROM items WHERE kind = 'show' AND library_id = ? AND metadata_at IS NULL";
+    assert_eq!(one(&app, without, series).await, 0);
 }
 
 /// Shows that the import's own fetch made one, after what Plex has of each

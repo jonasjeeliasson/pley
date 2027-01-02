@@ -1002,6 +1002,7 @@ impl Importer {
             again: false,
             playlists_counted: HashSet::new(),
             fetched: false,
+            unfetched: HashSet::new(),
             paired: Vec::new(),
         };
         tokio::spawn(run.go(choices));
@@ -1230,6 +1231,8 @@ struct Run {
     playlists_counted: HashSet<i64>,
     /// Whether the fetch has been asked for.
     fetched: bool,
+    /// Libraries with titles it split whose details are still to fetch.
+    unfetched: HashSet<i64>,
     /// Pley's libraries brought into.
     paired: Vec<i64>,
 }
@@ -1338,6 +1341,10 @@ impl Run {
                     self.state.scanner.enqueue_metadata(id);
                 }
             }
+        }
+        // So do those with titles it split.
+        for library in self.unfetched.drain() {
+            self.state.scanner.enqueue_metadata(library);
         }
         // Only a run that finished has every label it could bring on Pley's
         // titles: one that stopped leaves its libraries waiting for them.
@@ -1507,10 +1514,18 @@ impl Run {
             brought = self.bring(bring, &paired, &people, &titles, &index, &found).await;
         }
         // No fetch follows this time, whether or not all of it was brought.
+        let mut all = true;
         for id in split {
             if let Err(e) = self.state.metadata.refresh_unmerged(id).await {
+                all = false;
                 tracing::warn!("metadata for title {id}, split by the Plex import, failed: {e:#}");
             }
+        }
+        for library in self.unfetched.drain().filter(|_| all) {
+            sqlx::query("UPDATE libraries SET details_pending = 0 WHERE id = ?")
+                .bind(library)
+                .execute(&self.state.db.write)
+                .await?;
         }
         brought?;
         if !found.is_empty() {
@@ -1550,8 +1565,20 @@ impl Run {
             self.cancelled()?;
             match self.state.metadata.split_title(id).await {
                 Ok(titles) => {
-                    made.extend(titles);
                     split.insert(id);
+                    if titles.is_empty() {
+                        continue;
+                    }
+                    made.extend(titles);
+                    // Also for a server that stops before they're fetched.
+                    let library: i64 = sqlx::query_scalar(
+                        "UPDATE libraries SET details_pending = 1 WHERE id = (SELECT library_id FROM items WHERE id = ?)
+                         RETURNING id",
+                    )
+                    .bind(id)
+                    .fetch_one(&self.state.db.write)
+                    .await?;
+                    self.unfetched.insert(library);
                 }
                 Err(e) => tracing::debug!("the Plex import couldn't split title {id}: {e:#}"),
             }
@@ -1850,6 +1877,7 @@ impl Run {
             scanner.enqueue_metadata(library.library_id);
         }
         self.fetched = true;
+        self.unfetched.clear();
         self.step(Step::Fetching, 0);
         // Each library's last count, kept once its fetch is done and its
         // status gone.

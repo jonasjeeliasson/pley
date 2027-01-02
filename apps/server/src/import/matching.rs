@@ -249,6 +249,8 @@ pub struct Matches {
     found: HashMap<String, i64>,
     /// Of those in a title others went into, the file each was found by.
     by: HashMap<String, FoundBy>,
+    /// Of those in such a show that no file found, their place in it.
+    at: HashMap<String, FoundAt>,
     /// Titles Plex has as several, with different matches, which Pley
     /// couldn't tell apart ([`Self::follow`]).
     unclear: HashSet<i64>,
@@ -261,6 +263,14 @@ struct FoundBy {
     library: i64,
     path: String,
     above: usize,
+}
+
+/// The place of a season or an episode in a show, by Plex's `ratingKey`.
+#[derive(Clone)]
+struct FoundAt {
+    show: String,
+    season: i64,
+    episode: Option<i64>,
 }
 
 impl Matches {
@@ -286,13 +296,15 @@ impl Matches {
         Matches {
             found: found.map(|(key, id)| (key.clone(), *id)).collect(),
             by: self.by.clone(),
+            at: self.at.clone(),
             unclear: self.unclear.clone(),
         }
     }
 
     /// Once the titles `split` were split again, what was found in them is
     /// what its file is of `now`: each of Plex's titles the one that has its
-    /// own files. `was` is the index from before. `titles` are the movies and
+    /// own files. One that no file found is at its place in its own show, or
+    /// nowhere. `was` is the index from before. `titles` are the movies and
     /// shows of Plex's with their TMDB ids.
     pub fn follow<'a>(
         &mut self,
@@ -308,6 +320,20 @@ impl Matches {
             if let Some(id) = [Some(*item), parent, grandparent][by.above] {
                 *found = id;
             }
+        }
+        for (key, at) in self.at.iter().filter(|(key, _)| !self.by.contains_key(*key)) {
+            if !self.found.get(key).is_some_and(|id| split.contains(&was.title(*id))) {
+                continue;
+            }
+            let season = self.found.get(&at.show).and_then(|show| now.child(*show, at.season));
+            let there = match at.episode {
+                Some(episode) => season.and_then(|season| now.child(season, episode)),
+                None => season,
+            };
+            match there {
+                Some(id) => self.found.insert(key.clone(), id),
+                None => self.found.remove(key),
+            };
         }
         let mut matched: HashMap<i64, i64> = HashMap::new();
         for (key, tmdb) in titles {
@@ -355,7 +381,11 @@ impl Matches {
         let found = found?;
         self.insert(&item.rating_key, found);
         let (parent, grandparent) = index.parents(found);
-        if let Some((_, path)) = by_file.filter(|_| index.is_merged(index.title(found))) {
+        let merged = index.is_merged(index.title(found));
+        if merged && by_file.is_none() {
+            self.place(item);
+        }
+        if let Some((_, path)) = by_file.filter(|_| merged) {
             let keys = [Some(&item.rating_key), item.parent_rating_key.as_ref(), item.grandparent_rating_key.as_ref()];
             for (above, key) in keys.into_iter().enumerate() {
                 let Some(key) = key else { continue };
@@ -368,6 +398,23 @@ impl Matches {
             }
         }
         Some(found)
+    }
+
+    /// Keeps the place of `item`, and of the season of an episode, in a show.
+    fn place(&mut self, item: &Item) {
+        let (show, season, episode) = match item.kind.as_str() {
+            "season" => (&item.parent_rating_key, item.index, None),
+            "episode" => (&item.grandparent_rating_key, item.parent_index, item.index),
+            _ => return,
+        };
+        let (Some(show), Some(season)) = (show, season) else { return };
+        let at = |episode| FoundAt { show: show.clone(), season, episode };
+        self.at.insert(item.rating_key.clone(), at(episode));
+        if episode.is_some()
+            && let Some(parent) = &item.parent_rating_key
+        {
+            self.at.entry(parent.clone()).or_insert_with(|| at(None));
+        }
     }
 }
 
