@@ -17,6 +17,14 @@ describes how they are made.
   a request couldn't be sent, and every page. Pick it on your Account page or
   in Settings → General, or let Pley follow your device's language.
 
+### Changed
+
+- First scans of more MP4 films, and of MKV films with HE-AAC sound, are faster.
+- When several libraries are scanned, the files of the next are read while the
+  details of the one before are still being fetched.
+- Details that a scan had yet to fetch when the server stopped are fetched when
+  it starts again, rather than by the next scan.
+
 ### Fixed
 
 - A show whose folders have different names, such as `Show (2022)` and `Show`,
@@ -28,8 +36,18 @@ describes how they are made.
   finding new files.
 - Editing a library no longer warns that the limit on watched folders is reached
   when it isn't.
+- Without FFmpeg, or once it is uninstalled, the log says so once instead of
+  repeating "spawning ffprobe" for every file of each scan, and
+  Settings → Troubleshooting shows that it is missing.
 - Tools that read a Jellyfin server's libraries, such as Reviewarr, find
   Pley's with a token that may see everyone's activity.
+- Skipping or resuming far into some MP4 movies no longer stops playback on
+  iPhone, iPad, Mac and Apple TV, and in some Jellyfin apps.
+- Subtitles, NFO files and pictures with accents in their names are found beside
+  videos copied from a Mac.
+- Skipping to the last seconds of a converted MPEG-TS recording shows its
+  picture: it could play only the sound.
+- Album and audiobook covers found online no longer go missing at random.
 
 ## [0.2.2] - 2027-01-01
 

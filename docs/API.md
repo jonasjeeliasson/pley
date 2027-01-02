@@ -211,6 +211,7 @@ Go by the status and the `code`: `message` is for people, and its words change.
 | `session_stopped` | `410` | the playback session was [stopped from elsewhere](#stopping-a-stream); the body also has `"error": "session_stopped"`, and `message` is what the person who stopped it wrote, or `null` |
 | `too_many_requests` | `429` | attempt limits, below |
 | `internal` | `500` | |
+| `no_ffmpeg` | `500` | what was asked for needs FFmpeg, which is missing; files that play as they are still do |
 | `not_implemented` | `501` | |
 | `unavailable` | `503` | |
 
@@ -3724,7 +3725,8 @@ separately on the same machine does).
 
 They wait, with fingerprinting, while new libraries fill in: from the
 start of a library's first scan until no other first scan is queued (a
-later scan of a library queued behind it doesn't hold them), and while a
+later scan of a library queued behind it doesn't hold them, nor does a new
+library that waits for the details of one that isn't new), and while a
 Plex import runs (`waiting: "scanning"`). They would
 read the same disks and write the same database as the scans and the
 metadata fetch. Work already under way finishes, and what plays or is
@@ -4939,7 +4941,7 @@ interface ScanStatus {
   library_name: string;
   phase: "queued" | "walking" | "probing" | "metadata" | "done";
   processed: number;
-  total: number;
+  total: number;                    // 0 in "metadata" until its titles are counted, as while it waits for another library's details
   started_at: Timestamp;
   first: boolean;                   // the library's first scan (Home shows how far it is), from when it's queued
   // About how many seconds its files have left to be read ("probing"), or
