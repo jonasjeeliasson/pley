@@ -28,7 +28,7 @@ use pley_transcoder_api::ts::{PACKET as TS_PACKET, SYNC as TS_SYNC, payload as t
 
 use super::mpegts::{self, ADTS_AAC, AUDIO_STREAM_ID, Packet, SECOND, TIME_MASK, crc32};
 use super::{MediaPlaylist, NO_SEGMENTS, Segment, Segments, Tuner, Unread};
-use super::{get_text, media_playlist};
+use super::{aes, get_text, media_playlist};
 
 /// The most of an audio segment read: a few seconds of AAC are tens of
 /// kilobytes.
@@ -92,21 +92,27 @@ pub(super) fn rendition(master: &str, group: &str) -> Option<String> {
 pub(super) fn attribute<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
     let mut rest = attrs;
     while !rest.is_empty() {
-        let (key, after) = rest.split_once('=')?;
-        let (value, next) = match after.strip_prefix('"') {
-            Some(quoted) => {
-                let end = quoted.find('"')?;
-                let next = quoted[end + 1..].split_once(',').map_or("", |(_, n)| n);
-                (&quoted[..end], next)
-            }
-            None => after.split_once(',').unwrap_or((after, "")),
-        };
-        if key.trim() == name {
-            return Some(value.trim());
+        let (key, value, next) = split_attribute(rest)?;
+        if key == name {
+            return Some(value);
         }
         rest = next;
     }
     None
+}
+
+/// The first attribute and what follows it, keeping commas inside quotes.
+pub(super) fn split_attribute(attrs: &str) -> Option<(&str, &str, &str)> {
+    let (key, after) = attrs.split_once('=')?;
+    let after = after.trim_start();
+    let (value, next) = match after.strip_prefix('"') {
+        Some(quoted) => {
+            let (value, rest) = quoted.split_once('"')?;
+            (value, rest.split_once(',').map_or("", |(_, next)| next))
+        }
+        None => after.split_once(',').unwrap_or((after, "")),
+    };
+    Some((key.trim(), value.trim(), next))
 }
 
 /// Where the picture is: a segment of it in its playlist.
@@ -165,6 +171,7 @@ fn as_long(picture: &[Segment], audio: &[Segment]) -> bool {
 
 /// An audio rendition's playlist, followed beside the picture's.
 pub(super) struct Rendition {
+    url: url::Url,
     segments: Segments,
     playlist: Option<MediaPlaylist>,
     /// The next segment to read; set by the picture's first segment.
@@ -189,7 +196,8 @@ pub(super) struct Rendition {
 impl Rendition {
     pub(super) fn new(url: url::Url) -> Self {
         Self {
-            segments: Segments::new(url),
+            segments: Segments::new(url.clone()),
+            url,
             playlist: None,
             next: None,
             last: None,
@@ -233,18 +241,21 @@ impl Rendition {
     }
 
     /// Reads its playlist again, by `by`. Only one it can never read
-    /// (encrypted) gives it up; one empty for a moment keeps the last.
+    /// (unsupported encryption) gives it up; one empty for a moment keeps the last.
     pub(super) async fn refresh(&mut self, tuner: &Tuner, http: &reqwest::Client, by: Instant) {
         if !self.active() {
             return;
         }
         let Some(wait) = within(PLAYLIST_WAIT, by, Instant::now()) else { return };
-        let text = match get_text(tuner, http, &self.segments.playlist, wait).await {
+        let (base, text) = match get_text(tuner, http, &self.url, wait).await {
             Ok(text) => text,
             Err(why) => return self.failed(tuner.channel_id, &why),
         };
         match media_playlist(&text) {
-            Ok(playlist) => self.playlist = Some(playlist),
+            Ok(playlist) => {
+                self.segments.playlist = base;
+                self.playlist = Some(playlist);
+            }
             Err(why) if why == NO_SEGMENTS => {
                 tracing::debug!(channel = tuner.channel_id, "a live channel's audio playlist is empty for now");
             }
@@ -299,6 +310,8 @@ impl Rendition {
                     if !std::mem::replace(&mut self.said_unread, true) {
                         tracing::warn!(channel = tuner.channel_id, "a live channel's separate audio has a gap: {why}");
                     }
+                    // Another key may be at the address of one kept.
+                    self.segments.keys = aes::Keys::default();
                     self.read(&segment);
                     self.failures = 0;
                 }
@@ -350,7 +363,7 @@ impl Rendition {
             self.failures = 0;
             self.paused_until = Some(Instant::now() + PAUSE);
             (self.playlist, self.next, self.last, self.ahead) = (None, None, None, 0.0);
-            self.segments = Segments::new(self.segments.playlist.clone());
+            self.segments = Segments::new(self.url.clone());
         }
     }
 
@@ -759,6 +772,8 @@ mod tests {
         assert_eq!(attribute(attrs, "CODECS"), Some("avc1.64002a,mp4a.40.2"));
         assert_eq!(attribute(attrs, "FRAME-RATE"), Some("50.000"));
         assert_eq!(attribute(attrs, "RESOLUTION"), None);
+        // What follows a quoted value is passed over up to the next comma.
+        assert_eq!(attribute("CODECS=\"avc1,mp4a\";X=1, BANDWIDTH=9", "BANDWIDTH"), Some("9"));
     }
 
     #[test]
@@ -784,6 +799,72 @@ mod tests {
         let listed = "#EXTINF:2,\na.ts\n".repeat(behind as usize + 1);
         let playlist = segments(&format!("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n{listed}"));
         Picture { sequence, listed: playlist.segments.leak() }
+    }
+
+    #[tokio::test]
+    async fn separate_audio_reuses_the_key_with_each_segments_sequence() {
+        use super::super::tests::{channel_of, encrypt};
+        use axum::routing::get;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let provider = axum::Router::new()
+            .route(
+                "/audio/list.m3u8",
+                get(|| async {
+                    "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n\
+                 #EXTINF:2,\na.aac\n#EXTINF:2,\nb.aac\n"
+                }),
+            )
+            .route(
+                "/audio/key",
+                get(move || async move {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    vec![5u8; 16]
+                }),
+            )
+            .route("/audio/a.aac", get(|| async { encrypt([5; 16], 10, adts(3, &[1; 25])) }))
+            .route("/audio/b.aac", get(|| async { encrypt([5; 16], 11, adts(3, &[2; 10])) }));
+        let (url, tuner) = channel_of(provider, "/audio/list.m3u8").await;
+        let mut rendition = Rendition::new(url);
+        let http = reqwest::Client::new();
+        let by = Instant::now() + PLAYLIST_WAIT;
+        rendition.refresh(&tuner, &http, by).await;
+        let sound = rendition.take(&tuner, &http, at(10, 1), 4.0, by).await;
+        assert_eq!(sound.len(), 2);
+        assert_eq!(sound[0].data, adts(3, &[1; 25]));
+        assert_eq!(sound[1].data, adts(3, &[2; 10]));
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn another_key_at_the_same_address_is_fetched_after_a_gap() {
+        use super::super::tests::{channel_of, encrypt};
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let fetched = std::sync::Arc::new(AtomicU8::new(0));
+        let provider = axum::Router::new()
+            .route(
+                "/list.m3u8",
+                get(|| async {
+                    "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n\
+                     #EXTINF:2,\na.aac\n#EXTINF:2,\nb.aac\n#EXTINF:2,\nc.aac\n"
+                }),
+            )
+            .route("/key", get(move || async move { vec![fetched.fetch_add(1, Ordering::Relaxed); 16] }))
+            .route("/a.aac", get(|| async { encrypt([0; 16], 10, adts(3, &[1; 25])) }))
+            .route("/b.aac", get(|| async { encrypt([1; 16], 11, adts(3, &[2; 10])) }))
+            .route("/c.aac", get(|| async { encrypt([1; 16], 12, adts(3, &[3; 10])) }));
+        let (url, tuner) = channel_of(provider, "/list.m3u8").await;
+        let mut rendition = Rendition::new(url);
+        let http = reqwest::Client::new();
+        let by = Instant::now() + PLAYLIST_WAIT;
+        rendition.refresh(&tuner, &http, by).await;
+        let sound = rendition.take(&tuner, &http, at(10, 1), 6.0, by).await;
+        assert_eq!(sound.iter().map(|s| &s.data).collect::<Vec<_>>(), [&adts(3, &[1; 25]), &adts(3, &[3; 10])]);
     }
 
     #[test]
