@@ -8,6 +8,8 @@ describes how they are made.
 
 ## [Unreleased]
 
+## [0.1.29] - 2027-01-02
+
 ### Added
 
 - Italian (Italiano).
@@ -740,7 +742,8 @@ describes how they are made.
 
 - The version of the builds made by hand before the app had releases.
 
-[Unreleased]: https://github.com/pley-media-server/pley/compare/release-2027-01-01...HEAD
+[Unreleased]: https://github.com/pley-media-server/pley/compare/release-2027-01-02...HEAD
+[0.1.29]: https://github.com/pley-media-server/pley/releases/tag/release-2027-01-02
 [0.1.28]: https://github.com/pley-media-server/pley/releases/tag/release-2027-01-01
 [0.1.27]: https://github.com/pley-media-server/pley/releases/tag/release-2026-12-29
 [0.1.26]: https://github.com/pley-media-server/pley/releases/tag/release-2026-12-23
